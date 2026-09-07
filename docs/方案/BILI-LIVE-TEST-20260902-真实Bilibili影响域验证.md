@@ -195,7 +195,7 @@
 
 - 修改 `AGENTS.md`、`SoftwareTesting/SAFETY.md` 和 `SoftwareTesting/PROTOCOL.md`，只为 `T-BILIBILI-LIVE` 增加窄授权、顺序、结果和保留例外。
 - 新增 `SoftwareTesting/bilibili_live/README.md`，并从 `SoftwareTesting/README.md`、`docs/软件测试.md` 接入 Registry。
-- 在 `docs/字段契约.md` 记录仓库本地授权、固定场景、短期摘要和 fixture 候选字段；仓库授权存放于 Git common directory，另在 `.gitignore`、`tools/verify_source.py` 及相应测试中阻止场景文件和原始现场进入 Git。
+- 仓库本地授权、固定场景、短期摘要和 fixture 候选字段的当前承接为 [T-BILIBILI-LIVE 文件与字段合同](../../SoftwareTesting/bilibili_live/README.md#文件与字段合同)；仓库授权存放于 Git common directory，另在 `.gitignore`、`tools/verify_source.py` 及相应测试中阻止场景文件和原始现场进入 Git。
 
 ### 8.2 隔离、固定场景和工具
 

@@ -2,11 +2,17 @@
 
 ## 隔离运行目录
 
-T-PROJECT 默认在系统临时目录的 `bili_workspace_test` 下创建唯一 run；可以用 `BILI_TEST_ROOT` 覆盖，但测试根必须位于仓库外且不能包含仓库。每个 run 是测试根的直接子目录，并带 `.bili-workspace-test-run.json` 最小所有权标记；标记只用于校验项目、工作区、测试根和精确路径，不是长期结果 schema。
+T-PROJECT 默认在系统临时目录的 `bili_workspace_test` 下创建唯一 run。仓库外 run 是临时安全边界，不是长期证据协议；共用字段如下，套件的特殊限制由对应手册补充：
+
+| 文件或字段 | 类型与规则 |
+| --- | --- |
+| `.bili-workspace-test-run.json` | 最小所有权标记；记录 `kind`、`project_id`、`workspace_root`、`test_root`、`run_root`、`run_id` 和 `created_at`，只用于验证 run 是仓库外测试根的直接子目录 |
+| `BILI_TEST_ROOT` | 可选测试根覆盖；必须位于仓库外且不能包含仓库 |
+| `BILI_VERIFY_RUN_ROOT` | 只供隔离验证入口使用；必须通过所有权、直接父子关系、重解析点和 containment 校验，不能作为普通启动时改写数据根的后门 |
 
 配置、userdata、下载、HOME、缓存、临时文件、Python 字节码、pytest basetemp、日志和浏览器 profile 必须位于本次 run。`tools/t_project_isolation.py` 只提供 `create`、`validate` 和 `cleanup`：清理前重新验证所有权、直接父子关系、仓库外 containment 和重解析点，只删除精确 run，不删除测试根或相邻内容。
 
-本地 `scripts/dev/verify-source.sh` 在结果与失败诊断输出后清理自己的 run。CI `scripts/dev/run-playwright-phase.sh` 保留 run 到 `.github/workflows/ci.yml` 的 `if: always()` Artifact 上传结束，再由临时 runner 回收；不能在上传前调用 cleanup。普通测试不维护结果文件、期限或 GC。
+本地 `scripts/dev/verify-source.sh` 在结果与失败诊断输出后清理自己的 run。CI `scripts/dev/run-playwright-phase.sh` 保留 run 到 `.github/workflows/ci.yml` 的 `if: always()` Artifact 上传结束，再由临时 runner 回收；不能在上传前调用 cleanup。T-PROJECT 不写 `test_id`、结果 schema、保留期或 GC 元数据。
 
 T-DOCKER 手工入口使用 `scripts/windows/new-test-run.ps1` 的既有 `Create`/`Record` 调用形状，只接受 `T-DOCKER`，并写最小 Docker 交接记录。它不创建 T-PROJECT 证据，也不读取、迁移或删除既有仓库外记录。
 

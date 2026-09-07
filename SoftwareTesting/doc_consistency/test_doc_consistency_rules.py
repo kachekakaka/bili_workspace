@@ -215,23 +215,32 @@ class DocConsistencyRulesTest(unittest.TestCase):
         self.add_plan()
         self.assert_clean()
 
-    def test_plan_must_belong_to_its_item_and_keep_validation_fields(self) -> None:
+    def test_plan_must_belong_to_its_item(self) -> None:
         self.add_plan()
         self.replace(
             "docs/已知问题与待做需求.md",
             "- 方案：[实施方案](方案/FEATURE-001-示例能力.md)\n",
             "",
         )
-        self.replace(
-            "docs/方案/FEATURE-001-示例能力.md",
-            "- 具体验证项：运行行为测试\n",
-            "",
-        )
-
         errors = self.issues()
 
         self.assert_has(errors, "必须由对应待办条目链接")
-        self.assert_has(errors, "具体验证项 必须且只能出现一次")
+
+    def test_plan_validation_wording_is_not_a_mechanical_constraint(self) -> None:
+        self.add_plan()
+        variants = {
+            "prose": "本次普通验证覆盖示例能力，运行其行为测试。\n",
+            "table": "| 范围 | 检查 |\n| --- | --- |\n| 示例能力 | 普通行为测试 |\n",
+            "repeated_labels": (
+                "- 测试层级：普通验证\n"
+                "- 验证影响域：示例能力\n"
+                "- 具体验证项：运行行为测试\n"
+            ) * 2,
+        }
+        for name, content in variants.items():
+            with self.subTest(name=name):
+                self.write("docs/方案/FEATURE-001-示例能力.md", "# 示例能力方案\n\n" + content)
+                self.assert_clean()
 
     def test_one_item_cannot_keep_multiple_plans_and_paused_plan(self) -> None:
         self.add_plan("暂缓")

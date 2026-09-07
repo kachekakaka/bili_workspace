@@ -18,6 +18,15 @@ Playwright 不单独登记。`.github/workflows/ci.yml` 的 `playwright` job 是
 
 ## 规范命令
 
+测试专用控制字段由本套件承接，共用 run 所有权与路径字段见[测试安全](../SAFETY.md#隔离运行目录)：
+
+| 字段 | 所有者与规则 |
+| --- | --- |
+| `BILI_RUN_PLAYWRIGHT` | 只由 T-PROJECT runner 或 CI 在浏览器前置已经满足后设为 `1`，使 `playwright` marker 对应测试实际执行 |
+| `BILI_PLAYWRIGHT_CHROMIUM` | 可选的既有 Chromium、Chrome 或 Edge 可执行文件绝对路径；只供隔离测试使用，不触发安装、下载或用户 profile 复用 |
+
+T-PROJECT full 必须完成 Node 与 Playwright 阶段；缺少既有浏览器等必需前置时记录 `blocked`。
+
 ```bash
 sh scripts/dev/verify-source.sh
 ```

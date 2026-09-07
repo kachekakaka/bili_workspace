@@ -69,7 +69,6 @@ REQUIRED_LINKS = {
 ARCHIVE_AREAS = ("archive/docs", "archive/SoftwareTesting")
 ALLOWED_BACKLOG_STATUSES = {"待确认", "待实施", "实施中", "暂缓"}
 PLAN_REQUIRED_STATUSES = {"待实施", "实施中"}
-PLAN_FIELDS = ("测试层级", "验证影响域", "具体验证项")
 BACKLOG_HEADING_RE = re.compile(
     r"^##\s+(?P<id>[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)[：:]\s*(?P<title>.+?)\s*$"
 )
@@ -324,19 +323,6 @@ def _parse_backlog(root: Path, errors: list[str]) -> dict[str, BacklogItem]:
     return items
 
 
-def _check_plan_fields(path: Path, root: Path, errors: list[str]) -> None:
-    content = _read_text(path)
-    if content is None:
-        return
-    stripped = _strip_fenced_code(content)
-    for field in PLAN_FIELDS:
-        count = len(re.findall(rf"(?m)^\s*(?:[-*]\s*)?{re.escape(field)}\s*[：:]", stripped))
-        if count != 1:
-            errors.append(
-                f"{path.relative_to(root).as_posix()}: {field} 必须且只能出现一次"
-            )
-
-
 def _check_plans(root: Path, items: dict[str, BacklogItem], errors: list[str]) -> None:
     plans_root = root / "docs" / "方案"
     plans = tuple(sorted(plans_root.glob("*.md"))) if plans_root.is_dir() else ()
@@ -359,7 +345,6 @@ def _check_plans(root: Path, items: dict[str, BacklogItem], errors: list[str]) -
             errors.append(
                 f"{path.relative_to(root).as_posix()}: 必须由对应待办条目链接"
             )
-        _check_plan_fields(path, root, errors)
 
     for item_id, item in sorted(items.items()):
         plans_for_item = by_id[item_id]

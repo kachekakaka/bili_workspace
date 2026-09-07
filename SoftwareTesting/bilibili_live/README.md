@@ -4,11 +4,27 @@
 
 ## 授权和准备
 
-仓库长期真测授权位于当前 Git common directory 的 `bili-workspace/automatic-live-test.json`。它严格绑定 `project_id=bili_workspace`、凭据源和隔离测试根；同仓库 worktree 共享，clone、commit 和 push 不携带。只有维护者明确要求创建该文件才形成持续授权，删除文件即撤销。格式见[字段契约](../../docs/字段契约.md#t-bilibili-live-短期字段)。
+仓库长期真测授权位于当前 Git common directory 的 `bili-workspace/automatic-live-test.json`。它严格绑定 `project_id=bili_workspace`、凭据源和隔离测试根；同仓库 worktree 共享，clone、commit 和 push 不携带。只有维护者明确要求创建该文件才形成持续授权，删除文件即撤销。格式见本手册的[文件与字段合同](#文件与字段合同)。
 
 授权绑定的凭据源还必须已有 `.bili-workspace-data-root.json`、普通文件 `config/bbdown/BBDown.data`，以及提供固定 UID/八个 BV 的 `.bili-workspace-live-test.json` 场景文件。场景文件不再单独代表仓库授权；运行器不会创建它、扫描数据根或读取其他业务文件。自动入口从仓库本地授权取得两个根，显式入口仍要求调用者同时提供 `-DataRoot` 和绝对 `BILI_TEST_ROOT`。
 
 隔离测试根必须是专用仓库外目录，不得位于 `%LOCALAPPDATA%`，也不得与仓库或凭据源互相包含。每次运行会在其下新增唯一 run；产品、工具与浏览器子进程的 `HOME`、`USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、临时目录和 .NET 缓存均重定向到该 run。非通过结果会保留整个 run，成功结果只删除其中全部 `BBDown.data` 副本。
+
+## 文件与字段合同
+
+共用 run 所有权标记由[测试安全](../SAFETY.md#隔离运行目录)定义；以下只承接本套件的授权、场景和短期通信字段。
+
+| 文件或字段 | 类型与规则 |
+| --- | --- |
+| `<git-common-dir>/bili-workspace/automatic-live-test.json` | 当前仓库本地长期授权；UTF-8 JSON object，字段必须恰为 `schema_version=1`、`authorization="automatic_live_test"`、`project_id="bili_workspace"`、绝对 `credential_source` 与绝对 `test_root`。同一 Git common directory 的 worktree 共享，clone、commit 和 push 不携带；路径或日常数据根身份漂移时失效 |
+| `.bili-workspace-live-test.json` | 凭据源根内固定场景文件；UTF-8 JSON object，字段必须恰为 `schema_version=1`、`kind="bili-workspace-live-test"`、正整数字符串 `creator_uid`、恰好 8 个唯一合法 BV 的 `download_bvids`；运行器只读且不得创建，该文件不单独授予仓库长期真测权限 |
+| `BILI_TEST_ROOT` | 显式真链入口必填绝对路径；自动入口改用仓库本地授权的 `test_root`。两者均不得位于 `%LOCALAPPDATA%`，不得与工作区或凭据源互相包含，不得经过重解析点 |
+| `results/summary.json` | schema 1 短期摘要；至少含 `test_id="T-BILIBILI-LIVE"`、run 与 `source_identity`、按目标分别使用的 `candidate_identity` 或 `tool_provider`、`impact`、`target`、UID/BV、阶段与最终状态、计数、耗时、增长、结构漂移、停止原因、安全错误分类及受控中文 `reason`；禁止凭据源路径、原始异常正文及任何秘密 |
+| `results/raw-public/index.json` | 只登记本次公开响应的 `kind` 与 run 内文件名，不保存 URL、查询参数、请求或响应 header |
+| `results/fixture-candidate/*.json` | 完整结构的确定性脱敏候选；保留非动态字段名、嵌套、类型、null 与不同数组元素结构，真实值替换为固定有效占位值；真实值出现在字段名时安全停止，普通真测只写 run、不写仓库 |
+| 候选 live-session 文件 | 固定为 `results/candidate-live-ready.json`、`results/candidate-live-result.json` 和 `runtime/candidate-live.stop`；只接受候选 EXE 所在 `run/candidate` 的父级所有权与真链摘要，不接受凭据源路径；就绪与结果记录必须回显外部编排器一次性 256-bit 会话令牌的 SHA-256，明文令牌只经候选进程环境传入并在启动后移除 |
+
+`summary.json` 的 `status` 只使用 `passed`、`failed`、`blocked`、`inconclusive`、`not_run`。`fixture_drift` 非空且产品行为尚可时仍为 `inconclusive`；只有显式 `refresh-fixtures` 维护动作可以把已验证候选写入 `SoftwareTesting/bilibili_live/fixtures/`。成功 run 删除全部凭据副本，其他状态保留整个 run；满 72 小时不触发自动删除。
 
 ## 入口和影响域
 
