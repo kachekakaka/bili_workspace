@@ -29,7 +29,7 @@ def safe_cover_url(value: str) -> str:
     except ValueError:
         return ""
     host = (parsed.hostname or "").lower().rstrip(".")
-    if parsed.scheme.lower() != "https" or not host:
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
         return ""
     if not any(host == suffix or host.endswith("." + suffix) for suffix in _COVER_HOST_SUFFIXES):
         return ""
@@ -40,6 +40,8 @@ def safe_cover_url(value: str) -> str:
             return ""
     except ValueError:
         return ""
+    if parsed.scheme.lower() == "http":
+        return parsed._replace(scheme="https").geturl()
     return text
 
 
