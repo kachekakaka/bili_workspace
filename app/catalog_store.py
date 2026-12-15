@@ -4,13 +4,15 @@ import hashlib
 import json
 import mimetypes
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.database import Database
 from app.grouping import DEFAULT_GROUP, normalize_group
@@ -54,6 +56,22 @@ def _compatible_video_encode_args(runtime: RuntimeSettings) -> list[str]:
     return ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
 
 
+@dataclass(frozen=True)
+class _Original:
+    media_id: str
+    file_id: str
+    key: str
+    path: Path
+    size: int
+    mtime_ns: int
+    downloaded_at: float
+
+
+def _content_version(row: dict[str, Any]) -> str:
+    name = Path(row["relative_path"]).stem
+    return name if name.startswith("tr_") else "legacy"
+
+
 class CatalogStore:
     """Groups, media catalog, watch progress, and transcode records."""
 
@@ -63,6 +81,9 @@ class CatalogStore:
         self.index = index
         self.mutation_lock = threading.RLock()
         self._transcode_lock = threading.Semaphore(1)
+        self._originals: dict[str, _Original] = {}
+        self._failed_transcodes: dict[str, tuple[str, str]] = {}
+        self._retired_copies: dict[str, set[str]] = {}
         self._last_index_token: tuple[str, int, int, int] | None = None
         self._pending_sync: dict[str, None] = {}
         self._ensure_default_group()
@@ -128,6 +149,9 @@ class CatalogStore:
 
     def ensure_space(self, destination: str) -> None:
         target = self.runtime.temp_dir if destination == "device" else self.runtime.media_dir
+        self._check_space(target)
+
+    def _check_space(self, target: Path) -> None:
         free = shutil.disk_usage(target).free
         if free < self.runtime.min_free_bytes:
             required = self.runtime.min_free_bytes / 1024**3
@@ -503,6 +527,7 @@ class CatalogStore:
                         ).fetchall()
                         for old in old_files:
                             if str(old[0]) not in retained_ids:
+                                self._invalidate_transcodes(media_id, str(old[0]))
                                 connection.execute("DELETE FROM media_files WHERE id=?", (old[0],))
                         for _item, path in actual_files:
                             relative_path = relative_posix(self.runtime.media_dir, path)
@@ -542,6 +567,7 @@ class CatalogStore:
             if stale:
                 with self.database.transaction() as connection:
                     for key in stale:
+                        self._invalidate_transcodes(_media_id(key))
                         connection.execute("DELETE FROM media WHERE source_key=?", (key,))
             if patches:
                 try:
@@ -715,6 +741,10 @@ class CatalogStore:
 
     def media_detail(self, media_id: str, user_id: str) -> dict[str, Any] | None:
         self.sync_index()
+        with self.database.lock:
+            return self._read_detail(media_id, user_id)
+
+    def _read_detail(self, media_id: str, user_id: str) -> dict[str, Any] | None:
         row = self.database.one(
             "SELECT m.*,g.display_name AS group_name,g.folder_key AS group_folder "
             "FROM media m LEFT JOIN groups g ON g.id=m.group_id WHERE m.id=?",
@@ -732,6 +762,13 @@ class CatalogStore:
         )
         for item in row["files"]:
             item["watch_completed"] = bool(item["watch_completed"])
+            if item["kind"] == "compatible":
+                item["content_version"] = _content_version(item)
+        row["active_transcodes"] = self.database.all(
+            "SELECT id,source_file_id,status,progress_message FROM transcodes "
+            "WHERE media_id=? AND status IN ('queued','running')",
+            (media_id,),
+        ) if self._originals or self._failed_transcodes else []
         return row
 
     def media_keys(self, media_ids: list[str]) -> dict[str, str]:
@@ -775,6 +812,8 @@ class CatalogStore:
         path = resolve_under(base, str(row["relative_path"]))
         if not path.is_file() or path.is_symlink():
             raise FileNotFoundError("媒体文件已不存在")
+        if row["kind"] == "compatible":
+            row["content_version"] = _content_version(row)
         return row, path
 
     def save_progress(
@@ -833,6 +872,7 @@ class CatalogStore:
             return self.media_detail(media_id, "local") or {}
 
     def delete_media_record(self, media_id: str) -> None:
+        self._invalidate_transcodes(media_id)
         cursor = self.database.execute("DELETE FROM media WHERE id=?", (media_id,))
         if cursor.rowcount != 1:
             raise KeyError("作品不存在")
@@ -862,6 +902,7 @@ class CatalogStore:
                 missing.append(str(row["id"]))
         with self.database.transaction() as connection:
             for file_id in missing:
+                self._invalidate_transcodes(media_id, file_id)
                 connection.execute("DELETE FROM media_files WHERE id=?", (file_id,))
             connection.execute(
                 "UPDATE media SET total_size=?,updated_at=? WHERE id=?",
@@ -869,126 +910,242 @@ class CatalogStore:
             )
         return {"removed_rows": len(missing), "remaining_size": remaining_media_size}
 
-    def start_compatible(
-        self, media_id: str, file_id: str, ffmpeg: Path
-    ) -> dict[str, Any]:
+    def _invalidate_transcodes(self, media_id: str, file_id: str = "") -> None:
+        if not self._originals and not self._failed_transcodes:
+            return
+        self.database.execute(
+            "UPDATE transcodes SET status='failed',progress_message='原件已移除',"
+            "error='原件已移除',finished_at=? WHERE media_id=? AND status IN ('queued','running')"
+            + (" AND source_file_id=?" if file_id else ""),
+            (time.time(), media_id, file_id) if file_id else (time.time(), media_id),
+        )
+
+    def _original(self, media_id: str, file_id: str) -> _Original:
         row, source = self.resolve_media_file(file_id)
         if row["media_id"] != media_id:
             raise ValueError("文件不属于该作品")
-        self.ensure_space("device")
-        job_id = "tr_" + uuid.uuid4().hex[:20]
-        now = time.time()
-        self.database.execute(
-            "INSERT INTO transcodes(id,media_id,source_file_id,status,progress_message,created_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (job_id, media_id, file_id, "queued", "等待转码", now),
+        if row["kind"] != "media" or source.suffix.lower() not in _VIDEO_EXTENSIONS:
+            raise ValueError("请选择原始视频文件")
+        entry = self.index.get(row["source_key"])
+        if not entry or not any(
+            str(item.get("path", "")).replace("\\", "/") == row["relative_path"]
+            for item in entry.get("files", []) if isinstance(item, dict)
+        ):
+            raise ValueError("原件已移除或替换，请刷新作品详情")
+        stat = source.stat()
+        return _Original(
+            media_id, file_id, row["source_key"], source, stat.st_size,
+            stat.st_mtime_ns, float(entry.get("finished_at") or 0),
         )
-        thread = threading.Thread(
-            target=self._transcode_worker,
-            args=(job_id, row, source, Path(ffmpeg)),
-            daemon=True,
-            name=f"transcode-{job_id}",
-        )
-        thread.start()
-        return self.transcode_status(job_id) or {}
+
+    def start_compatible(
+        self, media_id: str, file_id: str, find_tool: Callable[[], Path | None]
+    ) -> dict[str, Any]:
+        media = self.database.one("SELECT source_key FROM media WHERE id=?", (media_id,))
+        if not media:
+            raise KeyError("作品不存在")
+        with self.index.publication_lock(media["source_key"]), self.mutation_lock:
+            original = self._original(media_id, file_id)
+            active = self.database.one(
+                "SELECT * FROM transcodes WHERE media_id=? AND source_file_id=? "
+                "AND status IN ('queued','running') LIMIT 1", (media_id, file_id),
+            )
+            if active:
+                active_id = active["id"]
+                if active_id in self._failed_transcodes:
+                    self._retry_transcode_failure(active_id)
+                    if active_id in self._failed_transcodes:
+                        raise RuntimeError("上次转码结果暂时无法保存，请稍后重试")
+                elif self._originals.get(active_id) == original:
+                    return active
+                else:
+                    self._invalidate_transcodes(media_id, file_id)
+            ffmpeg = find_tool()
+            if not ffmpeg:
+                raise RuntimeError("未找到 FFmpeg")
+            self._check_space(self.runtime.cache_dir)
+            job_id = "tr_" + uuid.uuid4().hex[:20]
+            with self.database.lock:
+                self.database.execute(
+                    "INSERT INTO transcodes(id,media_id,source_file_id,status,progress_message,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (job_id, media_id, file_id, "queued", "等待转码", time.time()),
+                )
+                self._originals[job_id] = original
+            reserved = self._transcode_lock.acquire(blocking=False)
+            try:
+                threading.Thread(
+                    target=self._transcode_worker,
+                    args=(job_id, original, Path(ffmpeg), reserved),
+                    daemon=True, name=f"transcode-{job_id}",
+                ).start()
+            except Exception as exc:
+                if reserved:
+                    self._transcode_lock.release()
+                self._fail_transcode(job_id, media_id, str(exc))
+            return self.transcode_status(job_id) or {}
 
     def transcode_status(self, job_id: str) -> dict[str, Any] | None:
-        return self.database.one("SELECT * FROM transcodes WHERE id=?", (job_id,))
+        if job_id in self._failed_transcodes:
+            with self.mutation_lock:
+                self._retry_transcode_failure(job_id)
+        job = self.database.one("SELECT * FROM transcodes WHERE id=?", (job_id,))
+        pending = self._failed_transcodes.get(job_id)
+        if job and pending and job["status"] in {"queued", "running"}:
+            job.update(status="failed", error=pending[1], progress_message="兼容副本生成失败")
+        return job
+
+    def _retry_transcode_failure(self, job_id: str) -> None:
+        pending = self._failed_transcodes.get(job_id)
+        if pending:
+            self._fail_transcode(job_id, *pending)
+
+    def _fail_transcode(self, job_id: str, media_id: str, error: str) -> None:
+        with self.mutation_lock:
+            try:
+                self.database.execute(
+                    "UPDATE transcodes SET status='failed',progress_message=?,error=?,"
+                    "finished_at=? WHERE id=? AND status IN ('queued','running')",
+                    ("兼容副本生成失败", error[-3000:], time.time(), job_id),
+                )
+                self._discard_output(job_id, media_id)
+                self._failed_transcodes.pop(job_id, None)
+            except (sqlite3.Error, OSError):
+                self._failed_transcodes[job_id] = (media_id, error[-3000:])
+            finally:
+                self._originals.pop(job_id, None)
 
     def _recover_transcodes(self) -> None:
-        now = time.time()
+        interrupted = self.database.all(
+            "SELECT id,media_id FROM transcodes WHERE status IN ('queued','running')"
+        )
+        if not interrupted:
+            return
         self.database.execute(
             "UPDATE transcodes SET status='failed',progress_message='服务重启中断转码',"
             "error='服务重启中断转码，可重新生成',finished_at=? "
             "WHERE status IN ('queued','running')",
-            (now,),
+            (time.time(),),
         )
+        for job in interrupted:
+            self._discard_output(job["id"], job["media_id"])
+
+    def _discard_output(self, job_id: str, media_id: str) -> None:
+        for relative in (f"compatible-work/{job_id}.mp4", f"compatible/{media_id}/{job_id}.mp4"):
+            try:
+                path = resolve_under(self.runtime.cache_dir, relative)
+                if path.is_file() and not self.database.one(
+                    "SELECT id FROM media_files WHERE storage='cache' AND relative_path=?", (relative,)
+                ):
+                    path.unlink()
+            except (OSError, UnsafePathError):
+                # An inaccessible interrupted output must not prevent service startup.
+                continue
+
+    def release_copy(self, file_id: str) -> None:
+        if file_id not in self._retired_copies:
+            return
+        with self.index.publication_lock(file_id):
+            pending = self._retired_copies.get(file_id)
+            if not pending:
+                return
+            for relative in tuple(pending):
+                try:
+                    path = resolve_under(self.runtime.cache_dir, relative)
+                    path.unlink(missing_ok=True)
+                except (OSError, UnsafePathError):
+                    continue
+                pending.remove(relative)
+            if not pending:
+                self._retired_copies.pop(file_id, None)
 
     def _transcode_worker(
-        self,
-        job_id: str,
-        row: dict[str, Any],
-        source: Path,
-        ffmpeg: Path,
+        self, job_id: str, original: _Original, ffmpeg: Path, reserved: bool
     ) -> None:
-        with self._transcode_lock:
-            self.database.execute(
+        if not reserved:
+            self._transcode_lock.acquire()
+        try:
+            if not reserved:
+                with self.index.publication_lock(original.key), self.mutation_lock:
+                    if self._original(original.media_id, original.file_id) != original:
+                        raise ValueError("排队期间原件已替换")
+                    self._check_space(self.runtime.cache_dir)
+            started = self.database.execute(
                 "UPDATE transcodes SET status='running',progress_message=?,started_at=? "
-                "WHERE id=?",
+                "WHERE id=? AND status='queued'",
                 ("正在生成 H.264/AAC 兼容副本", time.time(), job_id),
             )
-            try:
-                directory = resolve_under(
-                    self.runtime.cache_dir,
-                    f"compatible/{row['media_id']}",
+            if not started.rowcount:
+                return
+            work = resolve_under(self.runtime.cache_dir, f"compatible-work/{job_id}.mp4")
+            work.parent.mkdir(parents=True, exist_ok=True)
+            self._encode_copy(ffmpeg, original.path, work)
+            self._publish_copy(job_id, original, work)
+        except Exception as exc:  # noqa: BLE001
+            self._fail_transcode(job_id, original.media_id, str(exc))
+        finally:
+            self._originals.pop(job_id, None)
+            self._transcode_lock.release()
+
+    def _encode_copy(self, ffmpeg: Path, source: Path, output: Path) -> None:
+        command = [
+            str(ffmpeg), "-nostdin", "-n", "-i", str(source),
+            "-map", "0:v:0", "-map", "0:a?",
+            *_compatible_video_encode_args(self.runtime),
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        ]
+        if self.runtime.transcode_threads > 0 and not self.runtime.launcher_managed:
+            command += ["-threads", str(self.runtime.transcode_threads)]
+        command.append(str(output))
+        completed = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=24 * 3600, check=False,
+        )
+        if (completed.returncode or not output.is_file() or output.is_symlink()
+                or output.stat().st_size <= 0):
+            raise RuntimeError((completed.stderr or completed.stdout or "FFmpeg 转码失败")[-2000:])
+
+    def _publish_copy(self, job_id: str, original: _Original, work: Path) -> None:
+        directory = f"compatible/{original.media_id}"
+        filename = f"{original.file_id}.browser.mp4"
+        file_id = _file_id("cache", f"{directory}/{filename}")
+        relative = f"{directory}/{job_id}.mp4"
+        with (
+            self.index.publication_lock(original.key),
+            self.index.publication_lock(file_id),
+            self.mutation_lock,
+        ):
+            if self._original(original.media_id, original.file_id) != original:
+                raise ValueError("转码期间原件已替换")
+            if not self.database.one(
+                "SELECT id FROM transcodes WHERE id=? AND status='running'", (job_id,)
+            ):
+                raise ValueError("转码作业已失效")
+            output = resolve_under(self.runtime.cache_dir, relative)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            size = work.stat().st_size
+            work.rename(output)
+            now = time.time()
+            with self.database.transaction() as connection:
+                previous = connection.execute(
+                    "SELECT relative_path FROM media_files WHERE id=? AND kind='compatible'",
+                    (file_id,),
+                ).fetchone()
+                connection.execute(
+                    "INSERT INTO media_files(id,media_id,storage,relative_path,"
+                    "filename,size,mime_type,kind,is_primary,created_at) "
+                    "VALUES(?,?,'cache',?,?,?,'video/mp4','compatible',0,?) "
+                    "ON CONFLICT(id) DO UPDATE SET relative_path=excluded.relative_path,"
+                    "size=excluded.size,created_at=excluded.created_at",
+                    (file_id, original.media_id, relative, filename, size, now),
                 )
-                directory.mkdir(parents=True, exist_ok=True)
-                output = directory / f"{row['id']}.browser.mp4"
-                command = [
-                    str(ffmpeg),
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    *_compatible_video_encode_args(self.runtime),
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-movflags",
-                    "+faststart",
-                ]
-                if self.runtime.transcode_threads > 0 and not self.runtime.launcher_managed:
-                    command += ["-threads", str(self.runtime.transcode_threads)]
-                command.append(str(output))
-                completed = subprocess.run(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=24 * 3600,
-                    check=False,
+                updated = connection.execute(
+                    "UPDATE transcodes SET status='success',progress_message=?,"
+                    "output_file_id=?,finished_at=? WHERE id=? AND status='running'",
+                    ("兼容副本已生成", file_id, now, job_id),
                 )
-                if (
-                    completed.returncode != 0
-                    or not output.is_file()
-                    or output.stat().st_size <= 0
-                ):
-                    raise RuntimeError(
-                        (completed.stderr or completed.stdout or "FFmpeg 转码失败")[-2000:]
-                    )
-                relative_path = relative_posix(self.runtime.cache_dir, output)
-                new_id = _file_id("cache", relative_path)
-                with self.database.transaction() as connection:
-                    connection.execute(
-                        "INSERT OR REPLACE INTO media_files(id,media_id,storage,relative_path,"
-                        "filename,size,mime_type,kind,is_primary,created_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            new_id,
-                            row["media_id"],
-                            "cache",
-                            relative_path,
-                            output.name,
-                            output.stat().st_size,
-                            "video/mp4",
-                            "compatible",
-                            0,
-                            time.time(),
-                        ),
-                    )
-                    connection.execute(
-                        "UPDATE transcodes SET status='success',progress_message=?,"
-                        "output_file_id=?,finished_at=? WHERE id=?",
-                        ("兼容副本已生成", new_id, time.time(), job_id),
-                    )
-            except Exception as exc:  # noqa: BLE001
-                self.database.execute(
-                    "UPDATE transcodes SET status='failed',progress_message=?,error=?,"
-                    "finished_at=? WHERE id=?",
-                    ("兼容副本生成失败", str(exc)[-3000:], time.time(), job_id),
-                )
+                if not updated.rowcount:
+                    raise ValueError("转码作业已失效")
+            if previous and previous[0] != relative:
+                self._retired_copies.setdefault(file_id, set()).add(previous[0])
+        self.release_copy(file_id)

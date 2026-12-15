@@ -260,3 +260,46 @@ def test_batch_delete_commits_each_item_and_reports_mixed_result(
         params={"delete_files": "true"},
     )
     assert repeated.status_code == 404
+
+
+@pytest.mark.parametrize("queued,delete_files", [(True, True), (False, False), (False, True)])
+def test_delete_reimport_cannot_revive_old_copy(client, monkeypatch, queued, delete_files):
+    from tests.test_v05_media import _join_copy, _submit
+
+    media, target = _downloaded_media(client, "BVORIGINAL01")
+    media_id, source = media["id"], media["primary_file_id"]
+    catalog = client.state_ref.catalog_store
+    entered, resume = threading.Event(), threading.Event()
+    writes = []
+
+    def encode(tool, original, work):
+        writes.append(work)
+        with work.open("wb") as output:
+            output.write(b"partial")
+            entered.set()
+            assert resume.wait(8)
+
+    monkeypatch.setattr(catalog, "_encode_copy", encode)
+    if queued:
+        catalog._transcode_lock.acquire()
+    try:
+        job = _submit(client, media_id, source)
+        if not queued:
+            assert entered.wait(5)
+            assert not writes[0].is_relative_to(catalog.runtime.cache_dir / "compatible" / media_id)
+        response = client.delete(f"/api/library/{media_id}", params={"delete_files": delete_files})
+        assert response.status_code == 200 and target.exists() != delete_files
+        assert catalog.transcode_status(job["id"])["status"] == "failed"
+        created = client.post("/api/download", json={
+            "bvids": [media["source_key"]], "force": True, "min_height": 0,
+        })
+        assert wait_terminal(client.state_ref.queue, created.json()["data"][0]["id"])["status"] == "success"
+        assert catalog.media_detail(media_id, "alice")["files"][0]["id"] == source
+    finally:
+        resume.set()
+        if queued:
+            catalog._transcode_lock.release()
+    assert _join_copy(client, job)["status"] == "failed"
+    assert [f["kind"] for f in catalog.media_detail(media_id, "alice")["files"]] == ["media"]
+    assert bool(writes) is not queued
+    assert all(not work.exists() for work in writes)

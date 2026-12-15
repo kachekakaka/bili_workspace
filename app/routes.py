@@ -1173,32 +1173,33 @@ def api_media_detail(request: Request, media_id: str):
     return ok(value)
 
 
+def _library_file_response(request: Request, file_id: str, *, attachment: bool):
+    catalog = _state(request).catalog_store
+    try:
+        # An unrelated catalog sync or group change must not block a seek.
+        with catalog.index.publication_lock(file_id):
+            row, path = catalog.resolve_media_file(file_id)
+            compatible = row["kind"] == "compatible"
+            version = request.query_params.get("v")
+            if compatible and version is not None and version != row["content_version"]:
+                return err("兼容副本已更新，请重新加载", 409)
+            return file_response(
+                request, path, media_type=str(row["mime_type"]), filename=str(row["filename"]),
+                attachment=attachment,
+                on_close=(lambda: catalog.release_copy(file_id)) if compatible else None,
+            )
+    except (KeyError, FileNotFoundError) as exc:
+        return err(str(exc), 404)
+
+
 @catalog_router.api_route("/media/{file_id}/stream", methods=["GET", "HEAD"])
 def api_media_stream(request: Request, file_id: str):
-    try:
-        row, path = _state(request).catalog_store.resolve_media_file(file_id)
-    except KeyError as exc:
-        return err(str(exc), 404)
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
-    return file_response(
-        request, path, media_type=str(row["mime_type"]), filename=str(row["filename"]),
-        attachment=False, allow_range=True,
-    )
+    return _library_file_response(request, file_id, attachment=False)
 
 
 @catalog_router.api_route("/media/{file_id}/download", methods=["GET", "HEAD"])
 def api_media_download(request: Request, file_id: str):
-    try:
-        row, path = _state(request).catalog_store.resolve_media_file(file_id)
-    except KeyError as exc:
-        return err(str(exc), 404)
-    except FileNotFoundError as exc:
-        return err(str(exc), 404)
-    return file_response(
-        request, path, media_type=str(row["mime_type"]), filename=str(row["filename"]),
-        attachment=True, allow_range=True,
-    )
+    return _library_file_response(request, file_id, attachment=True)
 
 
 @catalog_router.put("/library/{media_id}/progress")
@@ -1225,15 +1226,16 @@ def api_move_media(request: Request, media_id: str, body: MediaMoveRequest):
 @catalog_router.post("/library/{media_id}/compatible")
 def api_compatible(request: Request, media_id: str, body: CompatibleRequest):
     state = _state(request)
-    ffmpeg = find_ffmpeg(state.config_store.get().bbdown_path())
-    if not ffmpeg:
-        return err("未找到 FFmpeg", 503)
     try:
-        job = state.catalog_store.start_compatible(media_id, body.file_id, ffmpeg)
-    except KeyError as exc:
+        job = state.catalog_store.start_compatible(
+            media_id, body.file_id, lambda: find_ffmpeg(state.config_store.get().bbdown_path())
+        )
+    except (KeyError, FileNotFoundError) as exc:
         return err(str(exc), 404)
     except ValueError as exc:
         return err(str(exc), 409)
+    except (RuntimeError, OSError) as exc:
+        return err(str(exc), 503)
     return ok(job)
 
 

@@ -532,3 +532,103 @@ def test_library_selection_and_tag_updates_preserve_card_nodes(
         assert tag_updates == 1
         assert card_identity() == {"first": True, "second": True}
         page.close()
+
+
+def test_compatible_recovers_lost_post_poll_and_detail_across_pages(library_browser):
+    item = library_item()
+    files = [
+        {"id": "file-1", "filename": "A.mkv", "kind": "media", "size": 10, "is_primary": True, "watch_position": 45},
+        {"id": "file-2", "filename": "B.mp4", "kind": "media", "size": 12},
+        {"id": "copy", "filename": "old.mp4", "kind": "compatible", "size": 8, "content_version": "legacy"},
+    ]
+    job = {"id": "job", "source_file_id": "file-1", "status": "running", "progress_message": "仍在转换 A"}
+    posts, polls, saves = [], [], []
+    active = []
+    fail_refresh = False
+
+    def route_api(route):
+        nonlocal fail_refresh
+        path = urlparse(route.request.url).path
+        if path == "/api/enhancements/library":
+            data = {"items": [item], "page": 1, "pages": 1, "total": 1}
+        elif path == "/api/library/media-1":
+            if fail_refresh:
+                fail_refresh = False
+                return route.abort("failed")
+            data = {**item, "files": files, "active_transcodes": active}
+        elif path.endswith("/compatible"):
+            posts.append(route.request.post_data_json)
+            active.append(job)
+            return route.abort("failed")
+        elif path == "/api/transcodes/job":
+            polls.append(path)
+            if len(polls) == 1:
+                return route.fulfill(status=503, json={"ok": False, "error": "offline"})
+            data = {**job, "status": "success", "output_file_id": "copy"}
+            active.clear()
+            files[-1].update(filename="fresh.mp4", size=4096, content_version="job")
+            fail_refresh = True
+        elif path.endswith("/progress"):
+            saves.append(route.request.post_data_json)
+            data = {}
+        elif path.startswith("/api/media/"):
+            return route.fulfill(status=204, body="")
+        else:
+            return mock_api(route)
+        route.fulfill(json=envelope(data))
+
+    with static_site() as base_url:
+        first, second = library_browser.new_page(), library_browser.new_page()
+        try:
+            for page in (first, second):
+                page.clock.install()
+                page.clock.pause_at(page.evaluate("new Date(Date.now()+1000).toISOString()"))
+                page.route("**/api/**", route_api)
+                page.goto(f"{base_url}/#/library", wait_until="domcontentloaded")
+            first.locator("[data-library-open]").first.click()
+            first.locator("#enhGenerateCompatible").click()
+            expect(first.locator("#enhCompatibleStatus")).to_have_text("仍在转换 A")
+            second.locator("[data-library-open]").first.click()
+            expect(second.locator("#enhGenerateCompatible")).to_be_disabled()
+            expect(second.locator("#enhCompatibleStatus")).to_have_text("仍在转换 A")
+            first.locator(".modal .close-button").click()
+            second.locator('[data-enh-play-file="file-2"]').click()
+            expect(second.locator("#enhGenerateCompatible")).to_be_enabled()
+            player = second.locator("#enhMediaPlayer")
+            # The 204 media stub has no decoder. Model a successful metadata event for B.
+            position = player.evaluate("""p => {
+                Object.defineProperties(p, {
+                    duration: {value: 100}, currentTime: {value: 0, writable: true},
+                    error: {value: null}, paused: {value: true}
+                });
+                p.dispatchEvent(new Event('loadedmetadata'));
+                return p.currentTime;
+            }""")
+            assert position == 0
+            with second.expect_response(lambda response: response.url.endswith("/progress")) as saved:
+                player.evaluate("p => { p.currentTime = 12; p.dispatchEvent(new Event('pause')); }")
+            assert saved.value.ok and saves[-1]["position_sec"] == 12
+            second.clock.fast_forward(3000)
+            assert not polls
+            assert player.evaluate("p => p.currentTime") == 12
+            second.locator(".modal .close-button").click()
+            second.locator("[data-library-open]").first.click()
+            status = second.locator("#enhCompatibleStatus")
+            expect(status).to_have_text("仍在转换 A")
+            second.clock.fast_forward(1600)
+            expect(status).to_contain_text("自动恢复")
+            expect(second.locator("#enhGenerateCompatible")).to_be_disabled()
+            second.evaluate("window.dispatchEvent(new Event('online'))")
+            expect(status).to_contain_text("恢复文件列表")
+            second.clock.fast_forward(1600)
+            expect(status).to_contain_text("已生成，请")
+            expect(second.locator(".file-list")).to_contain_text("fresh.mp4")
+            expect(second.locator('[data-enh-play-file="copy"]')).to_have_count(1)
+            expect(second.locator("#enhMediaPlayer")).to_have_attribute("src", "/api/media/file-1/stream")
+            second.locator('[data-enh-play-file="copy"]').click()
+            expect(second.locator("#enhMediaPlayer")).to_have_attribute("src", "/api/media/copy/stream?v=job")
+            assert posts == [{"file_id": "file-1"}] and len(polls) == 2
+            assert saves and all(save["file_id"] == "file-2" and save["position_sec"] == 12 for save in saves)
+        finally:
+            first.close()
+            second.close()

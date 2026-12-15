@@ -906,3 +906,53 @@ def test_change_count_increments_with_callback(tmp_env):
     assert queue.change_count() > before
     assert seen
     queue.stop()
+
+
+@pytest.mark.parametrize("replace", ["force", "retry", "rollback"])
+def test_original_publication_coordinates_with_compatible_copy(client, monkeypatch, replace):
+    from tests.test_v05_media import _download_one, _join_copy, _submit
+
+    state = client.state_ref
+    first = _download_one(client)
+    item = client.get("/api/library").json()["data"]["items"][0]
+    ready, swapped, publishing = threading.Event(), threading.Event(), threading.Event()
+    put = state.index.put
+    publish = state.catalog_store._publish_copy
+
+    def encode(tool, source, output):
+        output.write_bytes(b"from original")
+        ready.set()
+        assert swapped.wait(5)
+
+    def publish_copy(*args):
+        publishing.set()
+        return publish(*args)
+
+    def save_index(*args, **kwargs):
+        swapped.set()
+        assert publishing.wait(5)
+        if replace == "rollback":
+            raise OSError("index unavailable")
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(state.catalog_store, "_encode_copy", encode)
+    monkeypatch.setattr(state.catalog_store, "_publish_copy", publish_copy)
+    monkeypatch.setattr(state.index, "put", save_index)
+    job = _submit(client, item["id"], item["primary_file_id"])
+    assert ready.wait(5)
+    if replace == "retry":
+        state.queue.retry(first["id"])
+        task_id = first["id"]
+    else:
+        request = client.post("/api/download", json={
+            "items": [{"bvid": first["bvid"], "title": first["title"]}],
+            "group": "媒体测试", "min_height": 1080, "force": True,
+        })
+        task_id = request.json()["data"][0]["id"]
+    result = wait_terminal(state.queue, task_id)
+    assert swapped.is_set() and publishing.is_set()
+    assert result["status"] == ("failed" if replace == "rollback" else "success")
+    done = _join_copy(client, job)
+    assert done["status"] == ("success" if replace == "rollback" else "failed")
+    files = state.catalog_store.media_detail(item["id"], "local")["files"]
+    assert any(f["kind"] == "compatible" for f in files) == (replace == "rollback")

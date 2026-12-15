@@ -43,6 +43,237 @@ const DEFAULT_COLORS = Object.freeze({
   'NPC': '#0f766e',
   '不要': '#dc2626',
 });
+function fileRow(file, selected) {
+  const progress = file.watch_position > 1 ? ` · 已看 ${Math.round(file.watch_position)} 秒` : '';
+  return `<div class="file-row"><div><strong>${esc(file.filename)}</strong><div class="metric-foot">${file.kind === 'compatible' ? '兼容副本' : '原始文件'} · ${formatBytes(file.size)}${progress}</div></div><button type="button" class="btn small ${selected ? 'primary' : ''}" data-enh-play-file="${esc(file.id)}">播放</button></div>`;
+}
+
+function watchTranscodes({ api, url, media, body, signal, updateCopy }) {
+  const button = body.querySelector('#enhGenerateCompatible');
+  const status = body.querySelector('#enhCompatibleStatus');
+  const jobs = new Map((media.active_transcodes || []).map(job => [job.source_file_id, job]));
+  let selected;
+  let timer;
+  let reading;
+  let delay = 1500;
+
+  function cancelRead() {
+    clearTimeout(timer);
+    reading?.abort();
+    reading = null;
+  }
+  function render(message = '') {
+    button.disabled = jobs.has(selected.id) || selected.kind === 'compatible'
+      || !/\.(mp4|mkv|flv|webm|mov|ts|m4v)$/i.test(selected.filename || '');
+    status.textContent = message;
+  }
+  function observe(fileId, job) {
+    if (signal.aborted) return;
+    if (job.status === 'failed') jobs.delete(fileId);
+    else jobs.set(fileId, job);
+    if (selected.id !== fileId) return;
+    cancelRead();
+    delay = 1500;
+    if (job.status === 'failed') {
+      render(`${job.error || job.progress_message || '兼容副本生成失败'}；可重试`);
+    } else if (job.status === 'submitting') {
+      render('正在提交兼容副本任务…');
+    } else if (job.status === 'success' || job.status === 'unknown') {
+      render(job.status === 'success' ? '兼容副本已生成，正在更新文件列表…' : '正在确认提交结果…');
+      void read();
+    } else {
+      render(job.progress_message || (job.status === 'queued' ? '等待生成兼容副本' : '正在生成兼容副本'));
+      timer = setTimeout(read, delay);
+    }
+  }
+  async function read() {
+    const fileId = selected.id;
+    const job = jobs.get(fileId);
+    if (!job || job.status === 'submitting' || signal.aborted || reading) return;
+    clearTimeout(timer);
+    const controller = new AbortController();
+    reading = controller;
+    const refresh = job.status === 'success' || job.status === 'unknown';
+    try {
+      const path = refresh ? url : `/api/transcodes/${encodeURIComponent(job.id)}`;
+      const { data } = await api(path, { signal: controller.signal });
+      if (reading !== controller) return;
+      reading = null;
+      if (!refresh) {
+        observe(fileId, data);
+        return;
+      }
+      for (const file of data.files || []) {
+        if (file.kind === 'compatible' && (!job.output_file_id || file.id === job.output_file_id)) {
+          updateCopy(file);
+        }
+      }
+      const active = data.active_transcodes?.find(item => item.source_file_id === fileId);
+      if (active) {
+        observe(fileId, active);
+        return;
+      }
+      jobs.delete(fileId);
+      if (job.status === 'unknown') render('未查到进行中的转码，提交结果未知，请查看文件列表');
+      else if (data.files?.some(file => file.id === job.output_file_id)) render('兼容副本已生成，请在文件列表中选择播放');
+      else render('转码已完成，副本记录暂不可用');
+    } catch (error) {
+      if (reading !== controller) return;
+      reading = null;
+      if ([401, 403, 404].includes(error.status)) {
+        jobs.delete(fileId);
+        render(error.message);
+        return;
+      }
+      render(job.status === 'success' ? '兼容副本已生成，正在恢复文件列表…' : '暂时无法查询，正在自动恢复…');
+      timer = setTimeout(read, delay);
+      delay = Math.min(delay * 2, 30000);
+    }
+  }
+  button.addEventListener('click', async () => {
+    const fileId = selected.id;
+    if (button.disabled || jobs.has(fileId)) return;
+    observe(fileId, { status: 'submitting' });
+    try {
+      const { data } = await api(`${url}/compatible`, { method: 'POST', body: { file_id: fileId }, signal });
+      observe(fileId, data);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!error.status || error.code === 'invalid_response' || (error.status >= 500 && error.status !== 503)) {
+        observe(fileId, { status: 'unknown' });
+      } else {
+        jobs.delete(fileId);
+        if (selected.id === fileId) render(error.message);
+      }
+    }
+  }, { signal });
+  window.addEventListener('online', read, { signal });
+  signal.addEventListener('abort', cancelRead, { once: true });
+  return file => {
+    cancelRead();
+    selected = file;
+    const job = jobs.get(file.id);
+    if (job) observe(file.id, job);
+    else render();
+  };
+}
+
+function mountLibraryPlayer({ api, url, media, body, signal, initial }) {
+  const player = body.querySelector('#enhMediaPlayer');
+  const status = body.querySelector('#enhCompatibleStatus');
+  const files = media.files;
+  const list = body.querySelector('.file-list');
+  let current;
+  let load;
+  let lastSave = 0;
+  const buttons = () => list.querySelectorAll('[data-enh-play-file]');
+  const updateCopy = fresh => {
+    const existing = files.find(file => file.id === fresh.id);
+    const row = [...buttons()].find(node => node.dataset.enhPlayFile === fresh.id)?.closest('.file-row');
+    if (existing) {
+      if (existing === current) fresh.watch_position = current.watch_position;
+      Object.assign(existing, fresh);
+    } else files.push(fresh);
+    const html = fileRow(fresh, current.id === fresh.id);
+    if (row) row.outerHTML = html;
+    else list.insertAdjacentHTML('beforeend', html);
+  };
+  const select = watchTranscodes({ api, url, media, body, signal, updateCopy });
+
+  function save() {
+    if (!load?.ready || player.error || !Number.isFinite(player.duration) || player.duration <= 0) return;
+    current.watch_position = player.currentTime;
+    current.watch_duration = player.duration;
+    api(`${url}/progress`, {
+      method: 'PUT',
+      body: { file_id: current.id, position_sec: player.currentTime, duration_sec: player.duration },
+    }).catch(() => {});
+  }
+  async function recover(source) {
+    if (source.refreshing || source !== load || signal.aborted) return;
+    if (!source.version) {
+      if (!status.textContent) status.textContent = '当前文件无法播放；视频编码不兼容时可生成兼容副本';
+      return;
+    }
+    source.refreshing = true;
+    try {
+      const { data } = await api(url, { signal: source.controller.signal });
+      if (load !== source || signal.aborted) return;
+      const fresh = data.files?.find(file => file.id === current.id);
+      if (fresh?.content_version && fresh.content_version !== source.version) {
+        updateCopy(fresh);
+        open(current, source.playing, source.position);
+      } else if (player.error) status.textContent = '当前兼容副本无法播放';
+    } catch {
+      if (load === source && !signal.aborted) status.textContent = '暂时无法刷新兼容副本';
+    } finally {
+      source.refreshing = false;
+    }
+  }
+  function open(file, play, resume) {
+    load?.controller.abort();
+    player.pause();
+    current = file;
+    const source = {
+      controller: new AbortController(), version: file.content_version,
+      playing: play, position: resume ?? Number(file.watch_position || 0), ready: false,
+    };
+    load = source;
+    const options = { signal: source.controller.signal };
+    player.addEventListener('loadedmetadata', () => {
+      const position = source.position;
+      if (Number.isFinite(player.duration) && (resume !== undefined
+        || (position > 1 && position < player.duration - 2))) {
+        player.currentTime = Math.min(position, player.duration);
+      }
+      source.ready = true;
+    }, { ...options, once: true });
+    player.addEventListener('play', () => { source.playing = true; }, options);
+    player.addEventListener('pause', () => {
+      if (!source.ready || player.error || !player.paused) return;
+      source.playing = false;
+      save();
+    }, options);
+    const remember = () => {
+      if (source.ready && !player.error) source.position = player.currentTime;
+    };
+    player.addEventListener('seeking', remember, options);
+    player.addEventListener('timeupdate', () => {
+      remember();
+      if (source.ready && Date.now() - lastSave > 8000) {
+        lastSave = Date.now();
+        save();
+      }
+    }, options);
+    player.addEventListener('ended', save, options);
+    player.addEventListener('error', () => void recover(source), options);
+    player.addEventListener('stalled', () => {
+      if (source.version && player.seeking) void recover(source);
+    }, options);
+    const stream = `/api/media/${encodeURIComponent(file.id)}`;
+    player.src = `${stream}/stream${source.version ? `?v=${encodeURIComponent(source.version)}` : ''}`;
+    body.querySelector('#enhDownloadCurrent').href = `${stream}/download`;
+    for (const node of buttons()) node.classList.toggle('primary', node.dataset.enhPlayFile === file.id);
+    select(file);
+    if (play) player.play().catch(() => {});
+  }
+  list.addEventListener('click', event => {
+    const id = event.target.closest('[data-enh-play-file]')?.dataset.enhPlayFile;
+    const file = files.find(item => item.id === id);
+    if (!file) return;
+    save();
+    open(file, true);
+  }, { signal });
+  signal.addEventListener('abort', () => {
+    load.controller.abort();
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+  }, { once: true });
+  open(initial, false);
+  return save;
+}
+
 const libraryState = {
   page: 1,
   data: null,
@@ -505,16 +736,11 @@ export async function mount(root, context) {
   };
 
   const openMedia = async mediaId => {
-    let player = null;
-    let currentFile = null;
-    let saveTimer = 0;
     let save = () => {};
     const dialogController = new AbortController();
-    let pollTimer = 0;
     let closed = false;
     const stopPolling = () => {
       closed = true;
-      clearTimeout(pollTimer);
       dialogController.abort();
     };
     context.signal.addEventListener('abort', stopPolling, { once: true, signal: dialogController.signal });
@@ -525,128 +751,24 @@ export async function mount(root, context) {
         ownsModal = false;
         save();
         stopPolling();
-        player?.pause();
       },
     });
     ownsModal = true;
     try {
-      const response = await context.api(`/api/library/${encodeURIComponent(mediaId)}`, { signal: dialogController.signal });
+      const url = `/api/library/${encodeURIComponent(mediaId)}`;
+      const response = await context.api(url, { signal: dialogController.signal });
       if (closed || !context.isCurrent()) return;
       const media = response.data || {};
       const files = media.files || [];
-      currentFile = files.find(file => file.is_primary) || files.find(file => file.kind === 'media') || files[0];
+      const currentFile = files.find(file => file.is_primary) || files.find(file => file.kind === 'media') || files[0];
       if (!currentFile) {
         modal.body.innerHTML = '<div class="empty">作品没有可播放文件</div>';
         return;
       }
       modal.root.querySelector('.modal-head h2').textContent = media.title || media.bvid || '作品详情';
-      modal.body.innerHTML = `<div class="player-shell"><video id="enhMediaPlayer" controls playsinline preload="metadata" poster="${esc(coverUrl(media.cover))}" src="/api/media/${encodeURIComponent(currentFile.id)}/stream"></video></div><div class="card flat" style="margin-top:14px;padding:0"><div class="card-head"><div><h3>${esc(media.title || media.bvid)}</h3><p>${esc(media.bvid || media.source_key)} · ${esc(media.author || '-')} · ${esc(media.duration_text || '-')} · ${esc(media.selected_quality || media.selected_resolution || '-')} · ${esc(media.selected_codec || '-')}</p></div><span class="badge brand">${esc(media.group_name || '未分组')}</span></div><div class="toolbar"><a id="enhDownloadCurrent" class="btn primary" href="/api/media/${encodeURIComponent(currentFile.id)}/download">下载当前文件</a>${media.source_url ? `<a class="btn" href="${esc(media.source_url)}" target="_blank" rel="noopener noreferrer">B站原页面</a>` : ''}<button type="button" id="enhMoveCurrentMediaGroup" class="btn">▦ 修改分组</button><button type="button" id="enhDeleteCurrentMedia" class="btn danger">删除作品</button></div></div><div class="toolbar" style="margin-top:14px"><button type="button" id="enhGenerateCompatible" class="btn">生成兼容副本</button><span id="enhCompatibleStatus" role="status" class="metric-foot"></span></div><h3 style="margin:20px 0 10px">文件与分 P</h3><div class="file-list">${files.map(file => `<div class="file-row"><div><strong>${esc(file.filename)}</strong><div class="metric-foot">${file.kind === 'compatible' ? '兼容副本' : '原始文件'} · ${formatBytes(file.size)}${file.watch_position > 1 ? ` · 已看 ${Math.round(file.watch_position)} 秒` : ''}</div></div><button type="button" class="btn small ${file.id === currentFile.id ? 'primary' : ''}" data-enh-play-file="${esc(file.id)}">播放</button></div>`).join('')}</div>`;
-      player = modal.body.querySelector('#enhMediaPlayer');
-      const compatibleButton = modal.body.querySelector('#enhGenerateCompatible');
-      const compatibleStatus = modal.body.querySelector('#enhCompatibleStatus');
-      let transcodeBusy = false;
-      const updateCompatibleButton = () => {
-        compatibleButton.disabled = transcodeBusy || currentFile?.kind === 'compatible'
-          || !/\.(mp4|mkv|flv|webm|mov|ts|m4v)$/i.test(String(currentFile?.filename || ''));
-      };
-      const observeTranscode = async job => {
-        if (closed || !context.isCurrent()) return;
-        compatibleStatus.textContent = job.progress_message || (job.status === 'queued' ? '等待生成兼容副本' : '正在生成兼容副本');
-        if (job.status === 'success') {
-          const refreshed = await context.api(`/api/library/${encodeURIComponent(mediaId)}`, { signal: dialogController.signal });
-          if (closed || !context.isCurrent()) return;
-          const output = (refreshed.data?.files || []).find(file => file.id === job.output_file_id);
-          if (!output) throw new Error('兼容副本记录暂时不可用，请重新打开作品详情');
-          if (!files.some(file => file.id === output.id)) {
-            files.push(output);
-            const row = document.createElement('div');
-            row.className = 'file-row';
-            row.innerHTML = `<div><strong>${esc(output.filename)}</strong><div class="metric-foot">兼容副本 · ${formatBytes(output.size)}</div></div><button type="button" class="btn small" data-enh-play-file="${esc(output.id)}">播放</button>`;
-            modal.body.querySelector('.file-list').append(row);
-          }
-          compatibleStatus.textContent = '兼容副本已生成，请在文件列表中选择播放';
-          transcodeBusy = false;
-          updateCompatibleButton();
-        } else if (job.status === 'failed') {
-          throw new Error(job.error || job.progress_message || '兼容副本生成失败，可重试');
-        } else {
-          pollTimer = setTimeout(async () => {
-            try {
-              const result = await context.api(`/api/transcodes/${encodeURIComponent(job.id)}`, { signal: dialogController.signal });
-              await observeTranscode(result.data || {});
-            } catch (error) {
-              showTranscodeError(error);
-            }
-          }, 1500);
-        }
-      };
-      const showTranscodeError = error => {
-        if (closed || error?.name === 'AbortError') return;
-        transcodeBusy = false;
-        compatibleStatus.textContent = `${error.message || '兼容副本生成失败'}；可重试`;
-        updateCompatibleButton();
-      };
-      compatibleButton.addEventListener('click', async () => {
-        if (transcodeBusy || compatibleButton.disabled) return;
-        transcodeBusy = true;
-        updateCompatibleButton();
-        compatibleStatus.textContent = '正在提交兼容副本任务…';
-        try {
-          const result = await context.api(`/api/library/${encodeURIComponent(mediaId)}/compatible`, {
-            method: 'POST', body: { file_id: currentFile.id }, signal: dialogController.signal,
-          });
-          await observeTranscode(result.data || {});
-        } catch (error) {
-          showTranscodeError(error);
-        }
-      }, { signal: dialogController.signal });
-      player.addEventListener('error', () => {
-        if (!transcodeBusy && !compatibleStatus.textContent) compatibleStatus.textContent = '当前文件无法播放；视频编码不兼容时可生成兼容副本';
-      }, { signal: dialogController.signal });
-      updateCompatibleButton();
-      const setResume = file => {
-        const position = Number(file?.watch_position || 0);
-        if (!player || position <= 1) return;
-        const apply = () => {
-          try {
-            if (Number.isFinite(player.duration) && position < player.duration - 2) player.currentTime = position;
-          } catch {}
-        };
-        if (player.readyState >= 1) apply();
-        else player.addEventListener('loadedmetadata', apply, { once: true });
-      };
-      save = () => {
-        if (!currentFile || !player || !Number.isFinite(player.duration) || player.duration <= 0) return;
-        currentFile.watch_position = player.currentTime;
-        currentFile.watch_duration = player.duration;
-        context.api(`/api/library/${encodeURIComponent(mediaId)}/progress`, {
-          method: 'PUT',
-          body: { file_id: currentFile.id, position_sec: player.currentTime, duration_sec: player.duration },
-        }).catch(() => {});
-      };
-      setResume(currentFile);
-      player.addEventListener('timeupdate', () => {
-        if (Date.now() - saveTimer > 8000) {
-          saveTimer = Date.now();
-          save();
-        }
-      });
-      player.addEventListener('pause', save);
-      player.addEventListener('ended', save);
-      modal.body.addEventListener('click', event => {
-        const button = event.target.closest('[data-enh-play-file]');
-        if (!button) return;
-        const file = files.find(value => String(value.id) === String(button.dataset.enhPlayFile));
-        if (!file) return;
-        save();
-        player.pause();
-        currentFile = file;
-        player.src = `/api/media/${encodeURIComponent(file.id)}/stream`;
-        modal.body.querySelector('#enhDownloadCurrent').href = `/api/media/${encodeURIComponent(file.id)}/download`;
-        for (const node of modal.body.querySelectorAll('[data-enh-play-file]')) node.classList.toggle('primary', node === button);
-        setResume(file);
-        updateCompatibleButton();
-        player.play().catch(() => {});
+      modal.body.innerHTML = `<div class="player-shell"><video id="enhMediaPlayer" controls playsinline preload="metadata" poster="${esc(coverUrl(media.cover))}"></video></div><div class="card flat" style="margin-top:14px;padding:0"><div class="card-head"><div><h3>${esc(media.title || media.bvid)}</h3><p>${esc(media.bvid || media.source_key)} · ${esc(media.author || '-')} · ${esc(media.duration_text || '-')} · ${esc(media.selected_quality || media.selected_resolution || '-')} · ${esc(media.selected_codec || '-')}</p></div><span class="badge brand">${esc(media.group_name || '未分组')}</span></div><div class="toolbar"><a id="enhDownloadCurrent" class="btn primary" href="/api/media/${encodeURIComponent(currentFile.id)}/download">下载当前文件</a>${media.source_url ? `<a class="btn" href="${esc(media.source_url)}" target="_blank" rel="noopener noreferrer">B站原页面</a>` : ''}<button type="button" id="enhMoveCurrentMediaGroup" class="btn">▦ 修改分组</button><button type="button" id="enhDeleteCurrentMedia" class="btn danger">删除作品</button></div></div><div class="toolbar" style="margin-top:14px"><button type="button" id="enhGenerateCompatible" class="btn">生成兼容副本</button><span id="enhCompatibleStatus" role="status" class="metric-foot"></span></div><h3 style="margin:20px 0 10px">文件与分 P</h3><div class="file-list">${files.map(file => fileRow(file, file.id === currentFile.id)).join('')}</div>`;
+      save = mountLibraryPlayer({
+        api: context.api, url, media, body: modal.body, signal: dialogController.signal, initial: currentFile,
       });
       modal.body.querySelector('#enhMoveCurrentMediaGroup').addEventListener('click', () => {
         modal.close('move');

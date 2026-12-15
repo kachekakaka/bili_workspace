@@ -559,18 +559,20 @@ class Database:
             self._transaction_state.depth = depth + 1
             try:
                 yield self.connection
-            except Exception:
-                if depth == 0:
-                    self.connection.execute("ROLLBACK")
-                else:
-                    self.connection.execute(f"ROLLBACK TO {savepoint}")
-                    self.connection.execute(f"RELEASE {savepoint}")
-                raise
-            else:
                 if depth == 0:
                     self.connection.execute("COMMIT")
                 else:
                     self.connection.execute(f"RELEASE {savepoint}")
+            except BaseException:
+                # A rejected COMMIT can leave the shared connection in a transaction.
+                # Conversely, SQLite may already have rolled it back on an I/O error.
+                if self.connection.in_transaction:
+                    if depth == 0:
+                        self.connection.execute("ROLLBACK")
+                    else:
+                        self.connection.execute(f"ROLLBACK TO {savepoint}")
+                        self.connection.execute(f"RELEASE {savepoint}")
+                raise
             finally:
                 self._transaction_state.depth = depth
 

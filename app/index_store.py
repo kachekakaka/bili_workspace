@@ -9,6 +9,7 @@ import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
+from weakref import WeakValueDictionary
 
 from app.constants import MEDIA_EXTENSIONS
 from app.io_utils import atomic_write_json
@@ -26,6 +27,7 @@ class IndexStore:
 
     def __init__(self, download_dir: Path):
         self._lock = threading.RLock()
+        self._publication_locks: WeakValueDictionary[str, threading.RLock] = WeakValueDictionary()
         self.download_dir = Path()
         self.path = Path()
         self._data: dict[str, Any] = {}
@@ -35,6 +37,14 @@ class IndexStore:
         self._fallback = False
         self._recover: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         self.set_download_dir(download_dir)
+
+    def publication_lock(self, key: str) -> threading.RLock:
+        """Serialize publication and opening for one source or copy, not the entire catalog."""
+        with self._lock:
+            lock = self._publication_locks.get(key)
+            if lock is None:
+                lock = self._publication_locks[key] = threading.RLock()
+            return lock
 
     def set_download_dir(self, download_dir: Path) -> None:
         with self._lock:

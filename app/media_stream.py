@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import os
+from contextlib import nullcontext
 from email.utils import formatdate
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import BinaryIO, Callable, Iterator
 from urllib.parse import quote
 
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 CHUNK_SIZE = 1024 * 1024
 
@@ -38,6 +41,23 @@ def _disposition(filename: str, attachment: bool) -> str:
     return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
+class _OpenStream(StreamingResponse):
+    """Release the pinned file even if the client leaves before the first chunk."""
+
+    def __init__(self, chunks: Iterator[bytes], status: int, headers: dict[str, str],
+                 handle: BinaryIO, on_close: Callable[[], None]):
+        super().__init__(chunks, status_code=status, headers=headers)
+        self.handle = handle
+        self.on_close = on_close
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.handle.close()
+            await run_in_threadpool(self.on_close)
+
+
 def file_response(
     request: Request,
     path: Path,
@@ -47,9 +67,28 @@ def file_response(
     attachment: bool = False,
     allow_range: bool = True,
     on_complete: Callable[[], None] | None = None,
+    on_close: Callable[[], None] | None = None,
 ) -> Response:
     path = Path(path)
-    stat = path.stat()
+    handle = path.open("rb") if on_close else None
+    try:
+        response = _response(
+            request, path, media_type, filename, attachment, allow_range, on_complete, handle, on_close
+        )
+        if isinstance(response, _OpenStream):
+            handle = None
+        return response
+    finally:
+        if handle:
+            handle.close()
+
+
+def _response(
+    request: Request, path: Path, media_type: str, filename: str, attachment: bool,
+    allow_range: bool, on_complete: Callable[[], None] | None, opened: BinaryIO | None,
+    on_close: Callable[[], None] | None,
+) -> Response:
+    stat = os.fstat(opened.fileno()) if opened else path.stat()
     size = stat.st_size
     etag_seed = f"{stat.st_size}:{stat.st_mtime_ns}:{path.name}".encode()
     headers = {
@@ -62,6 +101,10 @@ def file_response(
     }
     start, end, status = 0, size - 1, 200
     range_value = request.headers.get("range", "") if allow_range else ""
+    if opened and range_value:
+        validator = request.headers.get("if-range")
+        if validator is not None and validator not in (headers["ETag"], headers["Last-Modified"]):
+            range_value = ""
     if range_value:
         try:
             start, end = parse_range(range_value, size)
@@ -80,7 +123,7 @@ def file_response(
         sent = 0
         completed = False
         try:
-            with path.open("rb") as handle:
+            with nullcontext(opened) if opened else path.open("rb") as handle:
                 handle.seek(start)
                 remaining = length
                 while remaining > 0:
@@ -95,4 +138,6 @@ def file_response(
             if completed and on_complete:
                 on_complete()
 
+    if opened is not None and on_close is not None:
+        return _OpenStream(iterator(), status, headers, opened, on_close)
     return StreamingResponse(iterator(), status_code=status, headers=headers)

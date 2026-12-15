@@ -6,6 +6,7 @@ import time
 import uuid
 import shutil
 from collections import Counter, deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -1584,7 +1585,6 @@ class TaskQueue:
         storage_root = task.storage_root or cfg.download_path()
         cancel_event = self._cancel_events.setdefault(task.id, threading.Event())
         work_dir = None
-        promotion = None
         previous_entry: dict[str, Any] | None = None
         try:
             self.index.set_download_dir(storage_root)
@@ -1715,67 +1715,76 @@ class TaskQueue:
 
             self._set_phase(task, "finalizing", message="正在校验媒体文件并提交索引")
             self._append_log(task, "\n[任务] BBDown 已退出，正在校验产物。\n")
-            try:
-                retry_files = None
-                if self.namespace_by_owner:
-                    output_path = export_relative_path(task.id)
-                else:
-                    output_path = final_relative_path(task.key, task.group_folder)
-                    if task.force:
-                        previous_entry = self.index.get_valid(task.key)
+            publication = nullcontext() if self.namespace_by_owner else self.index.publication_lock(task.key)
+            with publication:
+                try:
+                    retry_files = None
+                    if self.namespace_by_owner:
+                        output_path = export_relative_path(task.id)
                     else:
-                        entry = self.index.get(task.key)
-                        if entry and entry.get("path") != output_path:
-                            if self.index.get_valid(task.key):
-                                raise FileExistsError("已有媒体文件，已保留原作品")
-                        elif entry and task._retry_index_time and entry.get("finished_at") == task._retry_index_time:
-                            retry_files = entry.get("files")
-                promotion = promote_work_dir(
-                    storage_root, task.key, task.id, final_rel=output_path,
-                    replace_existing=task.force or self.namespace_by_owner,
-                    retry_files=retry_files,
-                )
-            except FileExistsError as exc:
-                if task.force or self.namespace_by_owner or exc.errno is not None:
+                        output_path = final_relative_path(task.key, task.group_folder)
+                        if task.force:
+                            previous_entry = self.index.get_valid(task.key)
+                        else:
+                            entry = self.index.get(task.key)
+                            if entry and entry.get("path") != output_path:
+                                if self.index.get_valid(task.key):
+                                    raise FileExistsError("已有媒体文件，已保留原作品")
+                            elif entry and task._retry_index_time and entry.get("finished_at") == task._retry_index_time:
+                                retry_files = entry.get("files")
+                    promotion = promote_work_dir(
+                        storage_root, task.key, task.id, final_rel=output_path,
+                        replace_existing=task.force or self.namespace_by_owner,
+                        retry_files=retry_files,
+                    )
+                except FileExistsError as exc:
+                    if task.force or self.namespace_by_owner or exc.errno is not None:
+                        raise
+                    cleanup_work_dir(storage_root, task.key, task.id)
+                    self._finish(task, "skipped", error=str(exc))
+                    return
+                try:
+                    files = promotion.files
+                    title = task.title or infer_title(files, task.bvid or task.key)
+                    self.index.put(
+                        task.key,
+                        title=title,
+                        path=output_path,
+                        files=files,
+                        extra={
+                            "url": task.url,
+                            "force": task.force,
+                            "cover": task.cover,
+                            "author": task.author,
+                            "pubdate": task.pubdate,
+                            "duration": task.duration,
+                            "play": task.play,
+                            "group": task.group,
+                            "group_id": task.group_id,
+                            "group_folder": task.group_folder,
+                            "min_height": task.min_height,
+                            "preferred_quality": task.preferred_quality,
+                            "quality_checked": task.quality_checked,
+                            "quality_verified": task.quality_verified,
+                            "quality_expected_parts": task.quality_expected_parts,
+                            "quality_verified_parts": task.quality_verified_parts,
+                            "quality_summary": task.quality_summary,
+                            "highest_available_height": task.highest_available_height,
+                            "highest_available_label": task.highest_available_label,
+                            "selected_quality": task.selected_quality,
+                            "selected_resolution": task.selected_resolution,
+                            "selected_codec": task.selected_codec,
+                            "selected_fps": task.selected_fps,
+                            "selected_height": task.selected_height,
+                            "selected_tracks": task.selected_tracks,
+                        },
+                    )
+                except Exception:
+                    try:
+                        promotion.rollback()
+                    except Exception as rollback_exc:  # noqa: BLE001
+                        self._append_log(task, f"\n恢复旧产物失败: {rollback_exc}\n")
                     raise
-                cleanup_work_dir(storage_root, task.key, task.id)
-                self._finish(task, "skipped", error=str(exc))
-                return
-            files = promotion.files
-            title = task.title or infer_title(files, task.bvid or task.key)
-            self.index.put(
-                task.key,
-                title=title,
-                path=output_path,
-                files=files,
-                extra={
-                    "url": task.url,
-                    "force": task.force,
-                    "cover": task.cover,
-                    "author": task.author,
-                    "pubdate": task.pubdate,
-                    "duration": task.duration,
-                    "play": task.play,
-                    "group": task.group,
-                    "group_id": task.group_id,
-                    "group_folder": task.group_folder,
-                    "min_height": task.min_height,
-                    "preferred_quality": task.preferred_quality,
-                    "quality_checked": task.quality_checked,
-                    "quality_verified": task.quality_verified,
-                    "quality_expected_parts": task.quality_expected_parts,
-                    "quality_verified_parts": task.quality_verified_parts,
-                    "quality_summary": task.quality_summary,
-                    "highest_available_height": task.highest_available_height,
-                    "highest_available_label": task.highest_available_label,
-                    "selected_quality": task.selected_quality,
-                    "selected_resolution": task.selected_resolution,
-                    "selected_codec": task.selected_codec,
-                    "selected_fps": task.selected_fps,
-                    "selected_height": task.selected_height,
-                    "selected_tracks": task.selected_tracks,
-                },
-            )
             promotion.commit()
             old_path = str((previous_entry or {}).get("path") or "")
             if old_path and old_path != output_path:
@@ -1793,11 +1802,6 @@ class TaskQueue:
                 task.error = ""
             self._finish(task, "success")
         except Exception as exc:  # noqa: BLE001
-            if promotion is not None:
-                try:
-                    promotion.rollback()
-                except Exception as rollback_exc:  # noqa: BLE001
-                    self._append_log(task, f"\n恢复旧产物失败: {rollback_exc}\n")
             if work_dir is not None:
                 try:
                     cleanup_work_dir(storage_root, task.key, task.id)
