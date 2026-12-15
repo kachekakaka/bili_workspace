@@ -16,7 +16,7 @@
 
 上述为源码依据。实际请求数、队列读取次数和错序场景在实施时用合成数据核对，不把推测写成实测收益。
 
-[兼容副本](../../app/catalog_store.py)需要单独验证 FFmpeg 输出、失败恢复和播放。[版本检查](../../web/assets/app/core/version-check.mjs)处理健康接口与页面版本，[设置页](../../web/assets/app/pages/settings.mjs)中的 `poll_hint_ms` 也没有控制本批作业轮询。二者继续独立，测试与 CI 去重沿用[原安排](DOC-TEST-20261215-项目约束与长期文档纠偏.md#最小验证与完成条件)。
+[兼容副本](../../app/catalog_store.py)需要单独验证 FFmpeg 输出、失败恢复和播放。[版本检查](../../web/assets/app/core/version-check.mjs)处理健康接口与页面版本，[设置页](../../web/assets/app/pages/settings.mjs)中的 `poll_hint_ms` 也没有控制本批作业轮询。二者继续独立。任务流与页面用例的覆盖差异见[第五批测试与 CI 复核记录](../../archive/docs/plans/DOC-TEST-20261215-项目约束与长期文档纠偏.md#第五批测试精简与-ci-复核)。
 
 ## 1. 全量入库遇到单项故障仍能推进
 

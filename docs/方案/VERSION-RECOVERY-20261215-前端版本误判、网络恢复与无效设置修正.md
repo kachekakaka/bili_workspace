@@ -62,7 +62,7 @@
 
 ## 范围、授权与结束条件
 
-- 2026-12-15 已获实施授权。范围为版本检查器、网页入口、设置页、对应测试与文档。按实际行为修正[设计文档](../设计文档.md)和[字段契约](../字段契约.md)。不改变认证、服务接口、版本生成和发布机制。固定版本值断言与 CI 重复覆盖的整体整理留给 [DOC-TEST](DOC-TEST-20261215-项目约束与长期文档纠偏.md)。
+- 2026-12-15 已获实施授权。范围为版本检查器、网页入口、设置页、对应测试与文档。按实际行为修正[设计文档](../设计文档.md)和[字段契约](../字段契约.md)。不改变认证、服务接口、版本生成和发布机制。固定版本值断言的合并和 CI 覆盖复核已在[第五批](../../archive/docs/plans/DOC-TEST-20261215-项目约束与长期文档纠偏.md#第五批测试精简与-ci-复核)完成。
 - 本批已获 [T-PROJECT full](../../SoftwareTesting/project/README.md#规范命令) 与 [Windows 候选验证](../../SoftwareTesting/launcher/README.md#windows-单文件候选)授权。公共前端运行时按[测试协议](../../SoftwareTesting/PROTOCOL.md#核心回归与影响扩展)运行完整入口 `sh scripts/dev/verify-source.sh`，包括核心回归和实际执行的 Playwright。内嵌网页完成受影响的启动器逻辑检查，候选入口为 `scripts/windows/validate-launcher-candidate.bat`。不启动 Docker，不晋升或发布。
 - 当前范围不改变 Bilibili 发现、下载、结果页面交互和播放链。若实际改动命中[真测影响域](../../SoftwareTesting/bilibili_live/README.md#入口和影响域)，按协议先核对授权和场景，再运行受影响链路。文档运行 [T-DOC](../../SoftwareTesting/doc_consistency/README.md) 和变更路径空白检查。
 - 实施后记录实际结果。缺少授权、固定构建缓存或其他必要条件时，继续独立且已授权的工作，列明未覆盖项，保留实施中。全部约定验收通过后按[待办生命周期](../README.md#轻量任务与活动方案)移除本项待办，归档方案并更新索引，不代替其他批次验收。
@@ -73,7 +73,8 @@
 
 - [版本检查器](../../web/assets/app/core/version-check.mjs)随[主界面](../../web/assets/app/main.mjs)启停。单次请求含读取响应体限时 5 秒。失败后可见页面从 2 秒开始逐步延长重试间隔，最长 60 秒。断网时作废旧请求，浏览器仍报告离线时每 60 秒复查未完成的检查。服务明确返回 `unknown` 时停止定时重试，手动重查和联网复查仍可用。
 - [版本单测](../../tests/frontend/version-check.test.mjs)覆盖失效请求迟到、读响应体超时、无联网事件时自行恢复、前进后退缓存恢复和停止后重启。[隔离 Chrome](../../tests/test_v070_version_playwright.py)在健康请求仍挂起时看到了新端口值，顶部刷新按钮已恢复可用。随后健康请求失败再恢复，用户未提交的端口输入没有丢失。明确冲突时，只有主动点击才发生一次页面重载。
-- [任务页](../../tests/test_v070_tasks_playwright.py)模拟健康接口返回 503 后恢复，原模拟事件连接未关闭或重建，仍能推送并更新任务卡片。[设置页](../../tests/test_playwright_layout.py)保存任务超时时未发送轮询间隔及托管的端口和目录。[配置 API](../../tests/test_api_config.py)验证上下限与越界拒绝，局部更新后配置和状态仍返回自定义值 3765。后端和原有配置文件格式未变。
+- [任务页](../../tests/test_v070_tasks_playwright.py)原用例确认健康接口从 503 恢复后有一个可用的模拟连接，未确认首次 503 前连接已建立。第五批补验时先保存已建立的连接，再触发 503，确认自动恢复后同一个连接仍能推送并更新任务卡片。
+- [设置页](../../tests/test_playwright_layout.py)保存任务超时时未发送轮询间隔及托管的端口和目录。[配置 API](../../tests/test_api_config.py)验证上下限与越界拒绝，局部更新后配置和状态仍返回自定义值 3765。后端和原有配置文件格式未变。
 - `T-PROJECT full` 通过。Windows 使用 Git for Windows 的 `sh -o igncr scripts/dev/verify-source.sh`。源码边界、编译、Ruff、Python 和 Playwright、前端语法与 Node 均已执行。pytest 532 项通过，7 项因平台或符号链接条件跳过，3 条警告。Node 59 项通过。隔离运行目录已清理。
 - 使用仓库 `.venv` 执行 `python -B -X utf8 -m pytest -q -p no:cacheprovider launcher/tests/test_app_integration.py launcher/tests/test_build_tools.py launcher/tests/test_runtime_smoke.py`，30 项通过。实际改动未命中真实 Bilibili 影响域，未运行真测。
 

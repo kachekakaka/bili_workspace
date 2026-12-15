@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import re
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -15,10 +13,6 @@ def test_dashboard_and_library_recovery_is_replaced_by_formal_modules():
     library = (
         ROOT / "web" / "assets" / "app" / "pages" / "library-impl.mjs"
     ).read_text(encoding="utf-8")
-    expected = re.search(r'data-frontend-version="([^"]+)"', index)
-    versions = re.findall(r'/assets/[^"\']+\?v=([^"\']+)', index)
-    assert expected is not None
-    assert versions and set(versions) == {expected.group(1)}
     for removed in (
         "enhancements-ui-recovery.js",
         "enhancements-library-overlay.js",

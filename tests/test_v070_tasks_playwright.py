@@ -63,12 +63,13 @@ def event_source_script():
 
 
 def test_version_recovery_keeps_the_original_task_stream(task_browser: Browser, event_source_script) -> None:
-    frontend = None
+    unavailable = False
 
     def health(route: Route) -> None:
-        if frontend is None:
+        if unavailable:
             route.fulfill(status=503, body="")
         else:
+            frontend = route.request.frame.evaluate("document.documentElement.dataset.frontendVersion")
             route.fulfill(json={"ok": True, "service": "bili_workspace", "frontend_version": frontend})
 
     with static_site() as base_url:
@@ -78,15 +79,29 @@ def test_version_recovery_keeps_the_original_task_stream(task_browser: Browser, 
         page.route("**/healthz**", health)
         page.goto(f"{base_url}/#/tasks", wait_until="domcontentloaded")
         page.wait_for_selector('[data-task-id="task-admin-1"]')
-        page.wait_for_selector('#browserVersionBadge[data-cache-match="unknown"]')
-        frontend = page.locator("html").get_attribute("data-frontend-version")
         page.wait_for_selector('#browserVersionBadge[data-cache-match="true"]')
-        assert page.evaluate(
-            "window.__v070EventSources.length === 1 && !window.__v070EventSources[0].closed"
-        )
+        original = page.evaluate_handle("""() => {
+            const sources = window.__v070EventSources;
+            return { source: sources[0], count: sources.length };
+        }""")
+
+        def assert_original_stream():
+            assert original.evaluate("""({ source, count }) =>
+                count === 1 && window.__v070EventSources.length === count &&
+                window.__v070EventSources[0] === source && !source.closed
+            """)
+
+        assert_original_stream()
+        unavailable = True
+        page.evaluate("window.dispatchEvent(new Event('online'))")
+        page.wait_for_selector('#browserVersionBadge[data-cache-match="unknown"]')
+        assert_original_stream()
+        unavailable = False
+        page.wait_for_selector('#browserVersionBadge[data-cache-match="true"]')
+        assert_original_stream()
         updated = {**task_items()[0], "display_title": "恢复后原连接推送"}
-        page.evaluate(
-            "task => window.__v070EventSources[0].emit('tasks', JSON.stringify({tasks: [task]}))",
+        original.evaluate(
+            "({ source }, task) => source.emit('tasks', JSON.stringify({tasks: [task]}))",
             updated,
         )
         page.locator('[data-task-id="task-admin-1"]').get_by_text(updated["display_title"], exact=True).wait_for()
