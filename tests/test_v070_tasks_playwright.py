@@ -62,6 +62,37 @@ def event_source_script():
     """
 
 
+def test_version_recovery_keeps_the_original_task_stream(task_browser: Browser, event_source_script) -> None:
+    frontend = None
+
+    def health(route: Route) -> None:
+        if frontend is None:
+            route.fulfill(status=503, body="")
+        else:
+            route.fulfill(json={"ok": True, "service": "bili_workspace", "frontend_version": frontend})
+
+    with static_site() as base_url:
+        page = task_browser.new_page()
+        page.add_init_script(event_source_script)
+        page.route("**/api/**", mock_api)
+        page.route("**/healthz**", health)
+        page.goto(f"{base_url}/#/tasks", wait_until="domcontentloaded")
+        page.wait_for_selector('[data-task-id="task-admin-1"]')
+        page.wait_for_selector('#browserVersionBadge[data-cache-match="unknown"]')
+        frontend = page.locator("html").get_attribute("data-frontend-version")
+        page.wait_for_selector('#browserVersionBadge[data-cache-match="true"]')
+        assert page.evaluate(
+            "window.__v070EventSources.length === 1 && !window.__v070EventSources[0].closed"
+        )
+        updated = {**task_items()[0], "display_title": "恢复后原连接推送"}
+        page.evaluate(
+            "task => window.__v070EventSources[0].emit('tasks', JSON.stringify({tasks: [task]}))",
+            updated,
+        )
+        page.locator('[data-task-id="task-admin-1"]').get_by_text(updated["display_title"], exact=True).wait_for()
+        page.close()
+
+
 def test_task_stream_switches_modes_and_zero_lease_closes_it(task_browser: Browser, event_source_script) -> None:
     with static_site() as base_url:
         context = task_browser.new_context(viewport={"width": 1024, "height": 768})

@@ -154,6 +154,7 @@ async function refreshShared({ signal, force = false } = {}) {
 }
 
 function stopApp({ clear = false } = {}) {
+  versionChecker.stop();
   router?.stop();
   router = null;
   chromeController?.abort();
@@ -253,7 +254,8 @@ function renderChrome() {
     const button = document.querySelector('#refreshButton');
     button.disabled = true;
     try {
-      await Promise.all([refreshShared({ signal, force: true }), versionChecker.refresh()]);
+      void versionChecker.refresh();
+      await refreshShared({ signal, force: true });
       await remount();
       toast.show('已刷新', 'good');
     } catch (error) {
@@ -327,6 +329,7 @@ async function bootAuthenticated() {
   appRoot.classList.remove('hidden');
   await refreshShared();
   renderChrome();
+  versionChecker.start();
   router = createAppRouter();
   router.start();
 }
@@ -430,7 +433,6 @@ async function bootAuth() {
 
 async function boot() {
   try {
-    versionChecker.start();
     await bootAuth();
   } catch (error) {
     authRoot.classList.remove('hidden');

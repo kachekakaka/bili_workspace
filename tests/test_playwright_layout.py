@@ -268,6 +268,42 @@ def mock_api(route: Route) -> None:
     )
 
 
+def test_settings_save_omits_poll_hint_and_managed_paths(browser: Browser) -> None:
+    def settings_api(route: Route) -> None:
+        if urlparse(route.request.url).path != "/api/config":
+            mock_api(route)
+        elif route.request.method == "GET":
+            route.fulfill(json=envelope(
+                {
+                    "host": "127.0.0.1", "port": 3398, "download_dir": "/downloads",
+                    "default_group": "未分组", "default_min_height": 1080,
+                    "download_timeout_sec": 3600, "poll_hint_ms": 3765,
+                },
+                protected_fields=["host", "bbdown_dir", "port", "download_dir"],
+            ))
+        else:
+            route.fulfill(json=envelope(route.request.post_data_json))
+
+    with static_site() as base_url:
+        page = browser.new_page()
+        page.route("**/api/**", settings_api)
+        page.goto(f"{base_url}/#/settings", wait_until="domcontentloaded")
+        form = page.locator("#settingsForm")
+        form.locator("summary").click()
+        assert form.locator("#cfgPort").is_disabled()
+        assert form.locator("#cfgDownload").is_disabled()
+        assert form.locator("#cfgPoll").count() == 0
+        assert "轮询" not in form.inner_text()
+        form.locator("#cfgTimeout").fill("601")
+        with page.expect_request(lambda req: req.method == "PUT" and urlparse(req.url).path == "/api/config") as saved:
+            form.locator('button[type="submit"]').click()
+        body = saved.value.post_data_json
+        assert body["download_timeout_sec"] == 601
+        assert {"port", "download_dir", "poll_hint_ms"}.isdisjoint(body)
+        page.get_by_text("设置已保存", exact=True).wait_for()
+        page.close()
+
+
 def assert_no_horizontal_overflow(page: Page) -> None:
     metrics = page.evaluate(
         """() => ({

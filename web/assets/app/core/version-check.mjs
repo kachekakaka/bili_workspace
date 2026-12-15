@@ -1,19 +1,19 @@
+const TIMEOUT_MS = 5000;
+const RETRY_MS = 2000;
+const MAX_RETRY_MS = 60000;
+
 function text(value) {
-  return String(value ?? '').trim();
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function version(value) {
+  const label = text(value);
+  return label === 'unknown' ? '' : label;
 }
 
 function applicationVersion(brandNode) {
   const match = text(brandNode?.textContent).match(/V([0-9]+(?:\.[0-9]+)*)/i);
   return match?.[1] || '';
-}
-
-export function versionMismatchReason({ loaded, expected, server, error = '' } = {}) {
-  if (expected && expected !== loaded) return `页面 ${expected} / 脚本 ${loaded}`;
-  if (!server && error) return '无法读取服务版本';
-  if (!server) return '';
-  if (server.service !== 'bili_workspace' || !server.frontend_version) return `服务仍是旧版 / 脚本 ${loaded}`;
-  if (text(server.frontend_version) !== loaded) return `服务 ${server.frontend_version} / 脚本 ${loaded}`;
-  return '';
 }
 
 export function createVersionChecker({
@@ -26,83 +26,156 @@ export function createVersionChecker({
 } = {}) {
   if (!badge) throw new TypeError('badge is required');
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl is required');
-  const loaded = text(loadedVersion);
-  const expected = text(expectedVersion);
-  let server = null;
-  let error = '';
-  let started = false;
-  let mismatch = '';
+  const loaded = version(loadedVersion);
+  const expected = version(expectedVersion);
+  const localConflict = loaded && expected && expected !== loaded ? `页面 ${expected} / 脚本 ${loaded}` : '';
+  const doc = windowRef.document;
+  let listeners = null;
+  let active = null;
+  let retryTimer;
+  let delay = RETRY_MS;
+  let offline = false;
+  let suspended = false;
+  let pending = false;
 
-  const render = () => {
-    mismatch = versionMismatchReason({ loaded, expected, server, error });
+  function render(server, checking = false) {
+    const serverFrontend = version(server?.frontend_version);
+    const mismatch = localConflict || (loaded && serverFrontend && serverFrontend !== loaded
+      ? `服务 ${serverFrontend} / 脚本 ${loaded}` : '');
+    const matched = loaded && expected === loaded && serverFrontend === loaded;
     const application = text(server?.version) || applicationVersion(brandNode);
     const build = text(server?.build_id);
-    const serverFrontend = text(server?.frontend_version);
-    const waiting = !server && !error;
+    const status = mismatch ? 'false' : matched ? 'true' : checking ? 'checking' : 'unknown';
     badge.className = `badge ${mismatch ? 'warn' : 'neutral'} browser-version-badge`;
-    badge.textContent = mismatch
-      ? `版本不一致 · ${mismatch} · 点击恢复`
-      : waiting
-        ? `前端 ${loaded} · 检查服务`
-        : `${application ? `应用 ${application} · ` : ''}前端 ${loaded}${build ? ` · 构建 ${build.slice(0, 8)}` : ''}`;
-    badge.title = mismatch
-      ? `浏览器页面与服务资源不一致：${mismatch}。请先重新启动服务，再点击这里强制刷新页面资源。`
-      : `应用版本：${application || '连接后显示'}；页面资源：${expected || '未声明'}；已载入脚本：${loaded}；服务资源：${serverFrontend || '读取中'}；服务构建：${build || '读取中'}`;
+    if (mismatch) {
+      badge.textContent = `版本不一致 · ${mismatch} · 点击重新加载`;
+      badge.title = `${mismatch}。点击重新加载页面，未保存的输入将丢失。`;
+    } else if (matched) {
+      badge.textContent = `${application ? `应用 ${application} · ` : ''}前端 ${loaded}${build ? ` · 构建 ${build.slice(0, 8)}` : ''}`;
+      badge.title = `应用版本：${application || '未知'}；页面资源：${expected}；已载入脚本：${loaded}；服务资源：${serverFrontend}；服务构建：${build || '未知'}`;
+    } else {
+      badge.textContent = checking ? `前端 ${loaded || '未知'} · 检查服务` : '版本暂时无法确认 · 点击重查';
+      badge.title = checking ? '正在检查版本' : '点击重新检查版本，不会重新加载页面';
+    }
     badge.dataset.loadedFrontendVersion = loaded;
     badge.dataset.expectedFrontendVersion = expected;
     badge.dataset.serverFrontendVersion = serverFrontend;
     badge.dataset.serverBuildId = build;
-    badge.dataset.cacheMatch = mismatch ? 'false' : waiting ? 'checking' : 'true';
-    badge.dataset.recoveryAction = mismatch ? 'reload' : '';
-    return mismatch;
-  };
+    badge.dataset.cacheMatch = status;
+    badge.dataset.recoveryAction = mismatch ? 'reload' : status === 'unknown' ? 'retry' : '';
+  }
 
-  const refresh = async () => {
+  function cancelRequest() {
+    if (!active) return;
+    const request = active;
+    active = null;
+    windowRef.clearTimeout(request.timeout);
+    request.controller.abort();
+  }
+
+  function retry() {
+    render(null);
+    if (localConflict) return;
+    pending = true;
+    if (suspended || doc.hidden) return;
+    retryTimer = windowRef.setTimeout(refresh, offline ? MAX_RETRY_MS : delay);
+    delay = Math.min(delay * 2, MAX_RETRY_MS);
+  }
+
+  async function read(request) {
+    let server = null;
     try {
       const response = await fetchImpl(`/healthz?_=${Date.now()}`, {
+        signal: request.controller.signal,
         cache: 'no-store',
         credentials: 'same-origin',
         headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const payload = await response.json();
-      server = payload && typeof payload === 'object' ? payload : null;
-      error = server ? '' : 'invalid payload';
-    } catch (caught) {
-      server = null;
-      error = text(caught?.message || caught || 'unknown error');
+      if (response.ok && active === request) {
+        const data = await response.json();
+        if (data?.ok === true && data.service === 'bili_workspace' && text(data.frontend_version)) {
+          server = data;
+        }
+      }
+    } catch {
+      // A failed read gives no evidence about the frontend version.
     }
-    render();
-    return Object.freeze({ server, error, mismatch });
-  };
+    if (active !== request) return;
+    active = null;
+    windowRef.clearTimeout(request.timeout);
+    if (!server) return retry();
+    // The service caches "unknown" at startup. A timer cannot resolve that value.
+    delay = RETRY_MS;
+    render(server);
+  }
 
-  const onPageShow = () => { void refresh(); };
-  const onClick = () => {
-    if (!mismatch) return;
-    try { windowRef?.location?.reload?.(); } catch {}
-  };
+  function refresh() {
+    if (!listeners) return;
+    windowRef.clearTimeout(retryTimer);
+    pending = suspended || doc.hidden;
+    if (pending) return;
+    if (active) return active.promise;
+    const request = { controller: new AbortController() };
+    active = request;
+    request.timeout = windowRef.setTimeout(() => {
+      if (active !== request) return;
+      cancelRequest();
+      retry();
+    }, TIMEOUT_MS);
+    request.promise = read(request);
+    return request.promise;
+  }
 
-  return Object.freeze({
-    start() {
-      if (started) return false;
-      started = true;
-      badge.addEventListener('click', onClick);
-      windowRef?.addEventListener?.('pageshow', onPageShow);
-      render();
+  function stop() {
+    if (!listeners) return false;
+    listeners.abort();
+    listeners = null;
+    windowRef.clearTimeout(retryTimer);
+    cancelRequest();
+    return true;
+  }
+
+  function start() {
+    if (listeners) return false;
+    listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    suspended = false;
+    delay = RETRY_MS;
+    offline = windowRef.navigator?.onLine === false;
+    badge.addEventListener('click', () => {
+      if (badge.dataset.recoveryAction === 'retry') void refresh();
+      else if (badge.dataset.recoveryAction === 'reload') windowRef.location.reload();
+    }, options);
+    windowRef.addEventListener('offline', () => {
+      offline = true;
+      if (!active && !pending) return;
+      cancelRequest();
+      windowRef.clearTimeout(retryTimer);
+      retry();
+    }, options);
+    windowRef.addEventListener('online', () => {
+      offline = false;
       void refresh();
-      return true;
-    },
-    stop() {
-      if (!started) return false;
-      started = false;
-      badge.removeEventListener('click', onClick);
-      windowRef?.removeEventListener?.('pageshow', onPageShow);
-      return true;
-    },
-    refresh,
-    render,
-    get() {
-      return Object.freeze({ server, error, mismatch });
-    },
-  });
+    }, options);
+    doc.addEventListener('visibilitychange', () => {
+      if (doc.hidden) windowRef.clearTimeout(retryTimer);
+      else if (pending) void refresh();
+    }, options);
+    windowRef.addEventListener('pagehide', event => {
+      if (!event.persisted) return stop();
+      suspended = true;
+      windowRef.clearTimeout(retryTimer);
+      cancelRequest();
+    }, options);
+    windowRef.addEventListener('pageshow', event => {
+      if (!event.persisted) return;
+      suspended = false;
+      void refresh();
+    }, options);
+    render(null, true);
+    void refresh();
+    return true;
+  }
+
+  return Object.freeze({ start, stop, refresh });
 }

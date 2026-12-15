@@ -23,7 +23,7 @@ def test_settings_keep_basic_fields_visible_and_fold_advanced_fields() -> None:
     assert "不熟悉时保持默认即可" in script
     for basic_id in ("cfgPort", "cfgDownload", "cfgGroup", "cfgQuality"):
         assert f'id="{basic_id}"' in script
-    for advanced_id in ("cfgTimeout", "cfgPoll", "cfgDfn", "cfgEncoding"):
+    for advanced_id in ("cfgTimeout", "cfgDfn", "cfgEncoding"):
         assert f'id="{advanced_id}"' in script
     assert script.index('id="cfgQuality"') < script.index("v062-settings-advanced")
 

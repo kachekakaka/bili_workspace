@@ -11,7 +11,7 @@ def _text(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-def test_browser_displays_application_frontend_and_server_versions() -> None:
+def test_page_and_script_declare_the_same_frontend_version() -> None:
     index = _text("web/index.html")
     main = _text("web/assets/app/main.mjs")
     version = _text("web/assets/app/core/version-check.mjs")
@@ -20,22 +20,6 @@ def test_browser_displays_application_frontend_and_server_versions() -> None:
     assert 'id="browserVersionBadge"' in index
     assert f"前端 {FRONTEND_VERSION}" in index
     assert f"const LOADED_FRONTEND_VERSION = '{FRONTEND_VERSION}';" in main
-    for token in (
-        "versionMismatchReason",
-        "应用 ${application}",
-        "版本不一致",
-        "服务仍是旧版",
-        "点击恢复",
-        "fetchImpl(`/healthz?_=${Date.now()}`",
-        "loadedFrontendVersion",
-        "expectedFrontendVersion",
-        "serverFrontendVersion",
-        "serverBuildId",
-        "cacheMatch",
-        "recoveryAction",
-        "location?.reload",
-    ):
-        assert token in version
     assert "MutationObserver" not in version
     assert "BiliEnhancements" not in version
 

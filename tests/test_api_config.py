@@ -19,6 +19,20 @@ def test_get_put_config(client, tmp_env):
     assert body["restart_required"] is True
 
 
+def test_poll_hint_survives_partial_updates_and_remains_api_editable(client):
+    for value in (200, 60_000, 3765):
+        response = client.put("/api/config", json={"poll_hint_ms": value})
+        assert response.json()["data"]["poll_hint_ms"] == value
+    for invalid in (199, 60_001):
+        assert client.put("/api/config", json={"poll_hint_ms": invalid}).status_code == 422
+
+    response = client.put("/api/config", json={"download_timeout_sec": 601})
+    assert response.json()["data"]["download_timeout_sec"] == 601
+    assert client.get("/api/config").json()["data"]["poll_hint_ms"] == 3765
+    assert client.get("/api/status").json()["data"]["poll_hint_ms"] == 3765
+    assert client.state_ref.config_store.persisted_dict()["poll_hint_ms"] == 3765
+
+
 def test_executable_directory_is_not_web_editable(client, tmp_env):
     attacker = tmp_env.root / "attacker"
     attacker.mkdir()
