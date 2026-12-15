@@ -425,40 +425,37 @@ def _decorate_group_task_counts(state: AppState, records: list[dict]) -> list[di
     return records
 
 
-def _decorate_task(state: AppState, task: dict, destination: str) -> dict:
+def _decorate_task(state: AppState, task: dict, destination: str, *, groups=None) -> dict:
     value = dict(task)
     value.pop("_retry_index_time", None)
     value["destination"] = destination
     value["destination_label"] = "设备导出" if destination == "device" else "NAS 媒体库"
     if destination == "device":
-        record = state.task_store.export_record(str(task["id"])) or {}
-        value["export_state"] = record.get("state", "preparing")
-        value["export_ready"] = record.get("state") == "ready"
+        if "export_created_at" not in value:
+            record = state.task_store.export_record(str(task["id"])) or {}
+            for key in ("state", "filename", "size", "expires_at", "created_at"):
+                value[f"export_{key}"] = record.get(key)
+        value["export_ready"] = value["export_state"] == "ready"
         value["export_available"] = (
             task.get("status") == "success"
-            and record.get("state", "preparing") in {"preparing", "ready"}
+            and value["export_state"] in {"preparing", "ready"}
+            and (value["export_expires_at"] or 0) > time.time()
         )
-        value["export_filename"] = record.get("filename", "")
-        value["export_size"] = int(record.get("size") or 0)
-        value["export_expires_at"] = record.get("expires_at")
+        value["export_filename"] = value["export_filename"] or ""
+        value["export_size"] = int(value["export_size"] or 0)
     else:
         if not value.get("group_id"):
-            group = state.catalog_store.group_by_folder(
-                str(task.get("group_folder") or "")
-            ) or state.catalog_store.group_by_name(str(task.get("group") or ""))
+            folder = str(task.get("group_folder") or "")
+            name = str(task.get("group") or "")
+            if groups is None:
+                group = state.catalog_store.group_by_folder(folder) or state.catalog_store.group_by_name(name)
+            else:
+                by_folder, by_name = groups
+                group = by_folder.get(folder.casefold()) or by_name.get(name.casefold())
             value["group_id"] = group.get("id", "") if group else ""
             if group:
                 value["group"] = group["display_name"]
     return value
-
-
-def _compact_task(value: dict) -> dict:
-    result = dict(value)
-    files = result.pop("files", None) or []
-    result["file_count"] = len(files)
-    result.pop("log_tail", None)
-    result.pop("selected_tracks", None)
-    return result
 
 
 # Authentication ---------------------------------------------------------

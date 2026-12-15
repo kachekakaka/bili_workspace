@@ -112,6 +112,14 @@ class TaskActionRequest(BaseModel):
     preferred_quality: QualityText | None = None
 
 
+class TaskDeletionTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success", "skipped", "failed", "cancelled"]
+    finished_at: float | None
+    export_created_at: float | None = None
+
+
 class TaskBatchRequest(TaskActionRequest):
     task_ids: list[ShortText] = Field(
         default_factory=list,
@@ -119,6 +127,15 @@ class TaskBatchRequest(TaskActionRequest):
         max_length=100,
     )
     action: Literal["retry", "cancel", "pause", "resume", "delete"]
+    expected: dict[ShortText, TaskDeletionTarget] | None = None
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> "TaskBatchRequest":
+        if self.expected is not None and (
+            self.action != "delete" or set(self.expected) != set(self.task_ids)
+        ):
+            raise ValueError("删除确认信息必须与所选任务一致")
+        return self
 
 
 class ClearTasksRequest(BaseModel):

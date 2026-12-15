@@ -5,7 +5,7 @@ import json
 import mimetypes
 import time
 from collections import Counter
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
@@ -13,7 +13,6 @@ from pydantic import ConfigDict
 
 from app import __version__
 from app.routes import (
-    _compact_task,
     _decorate_task,
     _parse_download_body,
     _remote,
@@ -110,9 +109,7 @@ def _queue_for_record(state, record: dict[str, Any]):
     return state.export_queue if record.get("destination") == "device" else state.queue
 
 
-def _live_record(
-    state, record: dict[str, Any], *, compact: bool = True
-) -> dict[str, Any]:
+def _live_record(state, record: dict[str, Any]) -> dict[str, Any]:
     queue = _queue_for_record(state, record)
     live = queue.get_task(str(record["id"]))
     value = dict(record)
@@ -125,8 +122,7 @@ def _live_record(
             value["owner"] = owner
         if owner_label:
             value["owner_label"] = owner_label
-    decorated = _decorate_task(state, value, str(value["destination"]))
-    return _compact_task(decorated) if compact else decorated
+    return _decorate_task(state, value, str(value["destination"]))
 
 
 def _summary(items: list[dict[str, Any]]) -> dict[str, int]:
@@ -153,22 +149,30 @@ def _list_records(
     sort: str = "created_at",
     direction: str = "desc",
 ) -> list[dict[str, Any]]:
-    auth = _auth(request)
-    owner_filter: str | None
-    if _is_admin(auth):
-        owner_filter = owner_user_id or None
-    else:
-        owner_filter = str(auth["user_id"])
     state = _state(request)
     records = state.task_store.list_task_records(
-        owner_user_id=owner_filter,
+        owner_user_id=_owner_filter(request, owner_user_id),
         status=status,
         destination=destination,
         query=query,
         sort=sort,
         direction=direction,
+        compact=True,
     )
-    return [_live_record(state, item) for item in records]
+    library, device = [], []
+    for item in records:
+        if item["status"] in {"queued", "running"}:
+            (device if item["destination"] == "device" else library).append(item)
+    state.queue.merge_progress(library)
+    state.export_queue.merge_progress(device)
+    groups = None
+    if any(item["destination"] == "library" and not item.get("group_id") for item in records):
+        rows = state.database.all("SELECT id,folder_key,display_name FROM groups")
+        groups = (
+            {row["folder_key"].casefold(): row for row in rows},
+            {row["display_name"].casefold(): row for row in rows},
+        )
+    return [_decorate_task(state, item, item["destination"], groups=groups) for item in records]
 
 
 def _owner_filter(request: Request, owner_user_id: str = "") -> str | None:
@@ -452,17 +456,14 @@ def create_download_selection(request: Request, body: OwnershipDownloadRequest):
     return ok(tasks, total=len(tasks), limit=selection_limit)
 
 
-@task_router.get("/tasks")
-def tasks_list(
-    request: Request,
-    owner_user_id: str = Query("", max_length=100),
-    status: str = Query("", max_length=30),
-    destination: str = Query("", max_length=20),
-    q: str = Query("", max_length=200),
-    sort: str = Query("created_at", max_length=30),
-    direction: Literal["asc", "desc"] = "desc",
-    group_by_user: bool = False,
-):
+OwnerQuery = Annotated[str, Query(max_length=100)]
+StatusQuery = Annotated[str, Query(max_length=30)]
+DestinationQuery = Annotated[str, Query(max_length=20)]
+SearchQuery = Annotated[str, Query(max_length=200)]
+SortQuery = Annotated[str, Query(max_length=30)]
+
+
+def _filter_error(status: str, destination: str):
     if status and status not in {
         "queued",
         "running",
@@ -474,6 +475,21 @@ def tasks_list(
         return err("任务状态筛选无效")
     if destination and destination not in {"library", "device"}:
         return err("任务目标筛选无效")
+
+
+@task_router.get("/tasks")
+def tasks_list(
+    request: Request,
+    owner_user_id: OwnerQuery = "",
+    status: StatusQuery = "",
+    destination: DestinationQuery = "",
+    q: SearchQuery = "",
+    sort: SortQuery = "created_at",
+    direction: Literal["asc", "desc"] = "desc",
+    group_by_user: bool = False,
+):
+    if error := _filter_error(status, destination):
+        return error
     items = _list_records(
         request,
         owner_user_id=owner_user_id,
@@ -520,7 +536,7 @@ def task_detail(request: Request, task_id: str):
     record = _record_for_request(request, task_id)
     if not record:
         return err("任务不存在", 404)
-    return ok(_live_record(_state(request), record, compact=False))
+    return ok(_live_record(_state(request), record))
 
 
 @task_router.get("/tasks/{task_id}/log")
@@ -560,6 +576,8 @@ def _apply_task_action(
     task_id: str,
     action: str,
     body: TaskActionRequest,
+    *,
+    expected: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     state = _state(request)
     auth = _auth(request)
@@ -597,7 +615,10 @@ def _apply_task_action(
     elif action == "pause":
         task = queue.pause(task_id)
     elif action == "delete":
-        queue.delete_task(task_id, delete_persisted=state.task_store.delete_terminal_task)
+        queue.delete_task(
+            task_id,
+            delete_persisted=lambda key: state.task_store.delete_terminal_task(key, expected=expected),
+        )
         result = {
             "id": task_id,
             "task_id": task_id,
@@ -674,7 +695,7 @@ def clear_finished(request: Request):
         if str(item.get("status") or "") not in TERMINAL_STATUSES:
             continue
         try:
-            _apply_task_action(request, str(item["id"]), "delete", TaskActionRequest())
+            _apply_task_action(request, str(item["id"]), "delete", TaskActionRequest(), expected=item)
             removed += 1
         except (KeyError, ValueError):
             continue
@@ -710,7 +731,10 @@ def enhanced_batch(request: Request, body: TaskBatchRequest):
     for task_id in list(dict.fromkeys(body.task_ids)):
         try:
             results.append(
-                _apply_task_action(request, task_id, body.action, action_body)
+                _apply_task_action(
+                    request, task_id, body.action, action_body,
+                    expected=body.expected[task_id].model_dump(exclude_unset=True) if body.expected else None,
+                )
             )
         except (KeyError, QueueFullError, ValueError) as exc:
             errors[task_id] = str(exc)
@@ -731,7 +755,7 @@ def enhanced_clear(request: Request, body: ClearTasksRequest):
             continue
         task_id = str(item["id"])
         try:
-            _apply_task_action(request, task_id, "delete", TaskActionRequest())
+            _apply_task_action(request, task_id, "delete", TaskActionRequest(), expected=item)
             removed += 1
         except (KeyError, ValueError) as exc:
             errors[task_id] = str(exc)
@@ -816,9 +840,16 @@ def _sse_counts_changed(queue, export_queue, *, last_library: int, last_export: 
 @task_router.get("/events")
 async def events(
     request: Request,
-    owner_user_id: str = Query("", max_length=100),
+    owner_user_id: OwnerQuery = "",
     view: Literal["full", "summary"] = "full",
+    status: StatusQuery = "",
+    destination: DestinationQuery = "",
+    q: SearchQuery = "",
+    sort: SortQuery = "created_at",
+    direction: Literal["asc", "desc"] = "desc",
 ):
+    if view == "full" and (error := _filter_error(status, destination)):
+        return error
     state = _state(request)
     auth = _auth(request)
     session_id = str(auth.get("session_id") or "")
@@ -860,7 +891,10 @@ async def events(
                     )
                 }
             else:
-                items = _list_records(request, owner_user_id=owner_user_id)
+                items = _list_records(
+                    request, owner_user_id=owner_user_id, status=status,
+                    destination=destination, query=q, sort=sort, direction=direction,
+                )
                 event_data = {"tasks": items, "summary": _summary(items)}
             fingerprint = json.dumps(
                 event_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")

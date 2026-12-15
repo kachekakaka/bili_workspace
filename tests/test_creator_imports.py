@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from app.creator_imports import CreatorImportManager
+from tests.conftest import wait_terminal
 
 
 def _video(number: int, pubdate: int) -> dict[str, Any]:
@@ -37,30 +38,21 @@ class FakeQueue:
         self.max_active_seen = 0
         self._lock = threading.Lock()
 
-    def active_count(self) -> int:
+    def import_capacity(self, task_ids):
         with self._lock:
-            own = sum(
-                task["status"] in {"queued", "running"}
-                for task in self.tasks.values()
-            )
+            own = {key for key in task_ids if self.tasks.get(key, {}).get("status") in {"queued", "running"}}
             external = sum(
                 task["status"] in {"queued", "running"}
                 for task in self.external_active.values()
             )
-            return own + external
+            return own, self.max_pending - len(own) - external
 
-    def key_statuses(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+    def has_active_key(self, key):
         with self._lock:
-            result = {
-                key: dict(self.external_active[key])
-                for key in keys
-                if key in self.external_active
-            }
-            for task in self.tasks.values():
-                key = str(task["source_key"])
-                if key in keys and task["status"] in {"queued", "running"}:
-                    result[key] = dict(task)
-            return result
+            return key in self.external_active or any(
+                task["source_key"] == key and task["status"] in {"queued", "running"}
+                for task in self.tasks.values()
+            )
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -124,6 +116,9 @@ class FakeDeletionStore:
 
 
 class FakeCatalogStore:
+    def __init__(self):
+        self.mutation_lock = threading.RLock()
+
     def resolve_group(self, group_id: str, fallback_name: str):
         del fallback_name
         return {
@@ -231,6 +226,147 @@ def test_import_orders_snapshot_and_classifies_expected_skips() -> None:
         assert job["skipped_deleted"] == 1
         assert job["processed"] == 4
         assert job["failed_count"] == 0
+        internal = manager._jobs[job["id"]]
+        assert not internal.pass_items and not internal.pending_items and not internal.active_task_ids
+    finally:
+        manager.stop()
+
+
+@pytest.mark.parametrize("failure_at", ["initial", "publish"])
+def test_one_worker_import_continues_before_unreadable_submission_recovers(client, monkeypatch, failure_at):
+    state = client.state_ref
+    manager = state.creator_imports
+    items = [_video(i, 200 - i) for i in (1, 2, 3)]
+    manager._page_loader = lambda *_: {"items": items, "pages": 1, "total": 3}
+    manager._profile_loader = lambda _: {}
+    assert manager.worker_window == 1
+    available = threading.Event()
+    original = state.index.get_valid
+    calls = 0
+
+    def read(key):
+        nonlocal calls
+        if key == items[0]["bvid"] and not available.is_set():
+            calls += 1
+            if failure_at == "initial" or calls > 1:
+                raise PermissionError("busy")
+        return original(key)
+
+    monkeypatch.setattr(state.index, "get_valid", read)
+    job, _ = manager.start(uid="123456", owner_user_id=state.task_store.default_owner_user_id(),
+                           group_id="", min_height=0)
+    done = _wait_for(manager, job["id"], {"completed"}, timeout=8)
+    tasks = sorted(state.queue.list_tasks(), key=lambda task: task["created_at"])
+    assert [t["bvid"] for t in tasks] == [items[i]["bvid"] for i in (1, 2, 0)]
+    assert [t["status"] for t in tasks] == ["success", "success", "queued"]
+    assert done["queued"] == done["processed"] == 3
+    assert done["failed_count"] == 0
+    available.set()
+    assert wait_terminal(state.queue, tasks[-1]["id"], timeout=8)["status"] == "success"
+    assert len(state.queue.list_tasks()) == 3
+
+
+def test_delayed_batch_rechecks_each_item_and_releases_newly_readable_work(monkeypatch):
+    items = [_video(i, 190 - i) for i in (4, 5, 6)]
+    queue = FakeQueue()
+    reads = Counter()
+    deleted = FakeDeletionStore()
+    index = FakeIndex()
+
+    def read(key):
+        reads[key] += 1
+        if key == items[0]["bvid"] and reads[key] == 2:
+            deleted.deleted.add(items[1]["bvid"])
+        if key != items[2]["bvid"] and reads[key] == 1:
+            raise OSError("offline")
+        return None
+
+    clock = SimpleNamespace(monotonic=lambda: 10 if reads[items[2]["bvid"]] else 0)
+    monkeypatch.setattr("app.creator_imports.time", clock)
+    monkeypatch.setattr(index, "get_valid", read)
+    manager = _manager(queue, lambda *_: {"items": items, "pages": 1, "total": len(items)},
+                       index=index, deleted=deleted, worker_window=1)
+    try:
+        job = _wait_for(manager, _start(manager), {"completed"})
+        assert job["skipped_deleted"] == 1 and job["processed"] == 3
+        assert queue.enqueued == [items[2]["bvid"], items[0]["bvid"]]
+    finally:
+        manager.stop()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_stop_while_waiting_for_directory_never_registers_a_task(stop):
+    queue = FakeQueue()
+    manager = _manager(queue, lambda *_: {"items": [_video(1, 180)], "pages": 1, "total": 1})
+    waiting = threading.Event()
+    capacity = queue.import_capacity
+
+    def ready(task_ids):
+        waiting.set()
+        return capacity(task_ids)
+
+    queue.import_capacity = ready
+    try:
+        with manager.catalog_store.mutation_lock:
+            job_id = _start(manager)
+            assert waiting.wait(3)
+            if stop:
+                thread = threading.Thread(target=manager.stop)
+                thread.start()
+                assert manager._jobs[job_id].cancel_event.wait(3)
+            else:
+                manager.cancel(job_id)
+        if stop:
+            thread.join(3)
+        result = _wait_for(manager, job_id, {"cancelled"})
+        assert not queue.enqueued and not manager.task_store.registered
+        assert result["failed_count"] == result["processed"] == 0
+    finally:
+        manager.stop()
+
+
+def test_cancellation_after_queue_check_precedes_durable_registration():
+    queue = FakeQueue()
+    manager = _manager(queue, lambda *_: {"items": [_video(1, 180)], "pages": 1, "total": 1})
+    enqueue = queue.enqueue
+
+    def cancel_then_publish(*args, **kwargs):
+        manager.cancel(manager._active_job_id)
+        return enqueue(*args, **kwargs)
+
+    queue.enqueue = cancel_then_publish
+    try:
+        result = _wait_for(manager, _start(manager), {"cancelled"})
+        assert not queue.enqueued and not manager.task_store.registered
+        assert result["failed_count"] == 0
+    finally:
+        manager.stop()
+
+
+def test_partial_snapshot_reads_only_first_hundred_failures_and_can_retry_all():
+    queue = FakeQueue()
+    items = [_video(i, 190) for i in range(130)]
+    queue.failures.update(item["bvid"] for item in items)
+    manager = _manager(queue, lambda *_: {"items": items, "pages": 1, "total": len(items)})
+    reads = []
+
+    class CountedFailures(OrderedDict):
+        def values(self):
+            for item in super().values():
+                reads.append(item)
+                yield item
+
+    try:
+        job_id = _start(manager)
+        _wait_for(manager, job_id, {"partial"})
+        job = manager._jobs[job_id]
+        assert not job.pass_items and not job.pending_items
+        job.failed_items = CountedFailures(job.failed_items)
+        snapshot = manager.get_job(job_id)
+        assert len(reads) == len(snapshot["failures"]) == 100
+        assert snapshot["processed"] == snapshot["failed_count"] == 130
+        manager.retry_failed(job_id)
+        assert _wait_for(manager, job_id, {"completed"})["queued"] == 130
     finally:
         manager.stop()
 

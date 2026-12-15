@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -34,38 +34,41 @@ def task_browser() -> Browser:
         instance.close()
 
 
-def test_task_stream_switches_modes_and_zero_lease_closes_it(task_browser: Browser) -> None:
+@pytest.fixture
+def event_source_script():
+    return """
+    (() => {
+      const instances = [];
+      class FakeEventSource {
+        constructor(url) {
+          this.url = url;
+          this.closed = false;
+          this.listeners = new Map();
+          instances.push(this);
+          queueMicrotask(() => this.emit('open', ''));
+        }
+        addEventListener(type, listener) {
+          if (!this.listeners.has(type)) this.listeners.set(type, []);
+          this.listeners.get(type).push(listener);
+        }
+        emit(type, data) {
+          for (const listener of this.listeners.get(type) || []) listener({data});
+        }
+        close() { this.closed = true; }
+      }
+      window.EventSource = FakeEventSource;
+      window.__v070EventSources = instances;
+    })();
+    """
+
+
+def test_task_stream_switches_modes_and_zero_lease_closes_it(task_browser: Browser, event_source_script) -> None:
     with static_site() as base_url:
         context = task_browser.new_context(viewport={"width": 1024, "height": 768})
         page = context.new_page()
         logged_in = True
 
-        page.add_init_script(
-            """
-            (() => {
-              const instances = [];
-              class FakeEventSource {
-                constructor(url) {
-                  this.url = url;
-                  this.closed = false;
-                  this.listeners = new Map();
-                  instances.push(this);
-                  queueMicrotask(() => this.emit('open', ''));
-                }
-                addEventListener(type, listener) {
-                  if (!this.listeners.has(type)) this.listeners.set(type, []);
-                  this.listeners.get(type).push(listener);
-                }
-                emit(type, data) {
-                  for (const listener of this.listeners.get(type) || []) listener({ data });
-                }
-                close() { this.closed = true; }
-              }
-              window.EventSource = FakeEventSource;
-              window.__v070EventSources = instances;
-            })();
-            """
-        )
+        page.add_init_script(event_source_script)
 
         def route_api(route: Route) -> None:
             nonlocal logged_in
@@ -98,13 +101,13 @@ def test_task_stream_switches_modes_and_zero_lease_closes_it(task_browser: Brows
 
         page.route("**/api/**", route_api)
         page.goto(f"{base_url}/index.html#/tasks", wait_until="domcontentloaded")
-        page.wait_for_selector('[data-enhanced-view="tasks"]')
+        page.wait_for_selector('#enhTaskStatus')
 
         for _ in range(10):
             page.evaluate("location.hash = '#/download'")
             page.wait_for_selector("#downloadForm")
             page.evaluate("location.hash = '#/tasks'")
-            page.wait_for_selector('[data-enhanced-view="tasks"]')
+            page.wait_for_selector('#enhTaskStatus')
 
         page.evaluate("location.hash = '#/dashboard'")
         page.wait_for_selector("#dashboardMetrics")
@@ -152,7 +155,7 @@ def test_task_stream_switches_modes_and_zero_lease_closes_it(task_browser: Brows
         context.close()
 
 
-def test_task_event_replaces_only_the_changed_card(task_browser: Browser) -> None:
+def test_task_event_replaces_only_the_changed_card(task_browser: Browser, event_source_script) -> None:
     first = {
         **task_items()[0],
         "id": "task-1",
@@ -187,30 +190,6 @@ def test_task_event_replaces_only_the_changed_card(task_browser: Browser) -> Non
         "can_retry_failed": True,
     }
     import_actions: list[str] = []
-    event_source_script = """
-      (() => {
-        const instances = [];
-        class FakeEventSource {
-          constructor(url) {
-            this.url = url;
-            this.closed = false;
-            this.listeners = new Map();
-            instances.push(this);
-            queueMicrotask(() => this.emit('open', ''));
-          }
-          addEventListener(type, listener) {
-            if (!this.listeners.has(type)) this.listeners.set(type, []);
-            this.listeners.get(type).push(listener);
-          }
-          emit(type, data) {
-            for (const listener of this.listeners.get(type) || []) listener({data});
-          }
-          close() { this.closed = true; }
-        }
-        window.EventSource = FakeEventSource;
-        window.__v070EventSources = instances;
-      })();
-    """
 
     def route_api(route: Route) -> None:
         path = urlparse(route.request.url).path
@@ -320,4 +299,114 @@ def test_task_event_replaces_only_the_changed_card(task_browser: Browser) -> Non
             })"""
         )
         assert final_identity == {"firstChanged": True, "secondPreserved": True}
+        page.close()
+
+
+def test_creator_import_to_filtered_realtime_tasks(task_browser: Browser, event_source_script):
+    jobs, queries, batches, polls = [], [], [], []
+    library = {
+        "owner_user_id": "admin-user", "owner_label": "管理员", "destination": "library",
+        "status": "queued", "phase": "queued", "title": "投稿", "finished_at": None,
+    }
+    first = {**library, "id": "a", "bvid": "BV0000000001", "created_at": 1}
+    second = {**library, "id": "b", "bvid": "BV0000000002", "created_at": 2}
+    device = {**task_items()[0], "title": "投稿", "id": "d", "export_created_at": 3}
+    items = [first, second, device]
+
+    def route_api(route):
+        parsed = urlparse(route.request.url)
+        path = parsed.path
+        if path == "/api/bilibili/creators/resolve":
+            result = envelope({
+                "state": "ready", "creator": {"uid": "123456", "name": "UP"},
+                "submissions": {"uid": "123456", "page": 1, "pages": 1, "total": 2,
+                                "items": [first, second], "order": "pubdate"},
+            })
+        elif path == "/api/bilibili/creator-imports":
+            if route.request.method == "POST":
+                jobs.append({"uid": route.request.post_data_json["uid"], "id": "job",
+                             "status": "enqueuing", "phase": "enqueuing", "discovered": 2})
+                result = envelope({"job": jobs[0], "created": True})
+            else:
+                polls.append(True)
+                result = envelope({"items": jobs})
+        elif path == "/api/tasks":
+            queries.append(parsed.query)
+            query = parse_qs(parsed.query)
+            rows = items if query.get("direction") == ["asc"] else items[::-1]
+            result = envelope(rows, summary={"all": len(rows)})
+        elif path == "/api/enhancements/tasks/batch":
+            batches.append(route.request.post_data_json)
+            result = envelope({"items": [{"id": "a"}], "errors": {}})
+        else:
+            return mock_api(route)
+        route.fulfill(json=result)
+
+    with static_site() as base_url:
+        page = task_browser.new_page(viewport={"width": 1200, "height": 800})
+        page.add_init_script(event_source_script)
+        page.clock.install()
+        page.route("**/api/**", route_api)
+        page.goto(f"{base_url}/#/search", wait_until="domcontentloaded")
+        page.wait_for_selector("#enhSearchQuery")
+        assert not polls
+        page.click('[data-search-discovery-mode="creator"]')
+        page.fill("[data-creator-input]", "123456")
+        page.click("[data-creator-start]")
+        page.click("[data-creator-import-start]:enabled")
+        page.click("[data-confirm-accept]")
+        page.wait_for_selector('[data-creator-import-job="job"]')
+        assert jobs[0]["uid"] == "123456"
+        page.evaluate("location.hash = '#/tasks'")
+        page.wait_for_selector('[data-task-id="a"]')
+        page.wait_for_selector('[data-creator-import-job="job"]')
+        page.fill("#enhTaskQuery", "投稿")
+        page.press("#enhTaskQuery", "Enter")
+        page.wait_for_selector('[data-task-id="a"]')
+        page.check('[data-task-select="a"]')
+        page.check('[data-task-select="b"]')
+        page.evaluate("window.cardA = document.querySelector('[data-task-id=a]')")
+        page.select_option("#enhTaskDirection", "asc")
+        page.wait_for_function("document.querySelector('[data-task-id]')?.dataset.taskId === 'a'")
+        assert page.evaluate("window.cardA === document.querySelector('[data-task-id=a]')")
+        assert page.is_checked('[data-task-select="a"]')
+        assert len(queries) == 3
+        assert parse_qs(queries[-1]) == {"q": ["投稿"], "direction": ["asc"]}
+        assert page.evaluate("window.__v070EventSources.at(-1).url") == "/api/events?" + queries[-1]
+        first.update(status="success", phase="completed", finished_at=10)
+        second.update(status="skipped", phase="skipped", finished_at=11)
+        device.update(export_available=False, export_state="downloaded")
+        emit = """rows => window.__v070EventSources.at(-1).emit('tasks',
+                    JSON.stringify({tasks: rows, summary: {all: rows.length, queued: 0}}))"""
+        page.evaluate(emit, items)
+        assert "已完成" in page.inner_text('[data-task-id="a"]')
+        assert "已跳过" in page.inner_text('[data-task-id="b"]')
+        assert not page.locator('[href="/api/exports/d/download"]').count()
+        assert "已选择 2" in page.inner_text("#enhTaskSummary")
+        page.check("#enhTaskGroupByUser")
+        assert page.locator(".enh-task-user-group").count() == 2
+        page.uncheck("#enhTaskGroupByUser")
+        assert not page.locator(".enh-task-user-group").count()
+        assert page.is_checked('[data-task-select="b"]')
+        page.evaluate("window.__v070EventSources.at(-1).onerror()")
+        assert "重连" in page.inner_text("#enhTaskSummary")
+        page.evaluate("window.__v070EventSources.at(-1).emit('open')")
+        assert page.evaluate("window.__v070EventSources.length") == len(queries) == 3
+        page.click('[data-enh-task-batch="delete"]')
+        page.wait_for_selector("[data-confirm-accept]")
+        items[1] = {**second, "id": "new"}
+        page.evaluate(emit, items)
+        page.click("[data-confirm-accept]")
+        page.wait_for_function("document.querySelector('#enhTaskSummary')?.textContent.includes('已选择 0')")
+        assert batches[0]["task_ids"] == ["a"]
+        assert batches[0]["expected"] == {"a": {"status": "success", "finished_at": 10}}
+        page.evaluate("location.hash = '#/dashboard'")
+        page.wait_for_selector("#dashboardMetrics")
+        active = "window.__v070EventSources.filter(s => !s.closed).map(s => s.url)"
+        assert page.evaluate(active) == ["/api/events?view=summary"]
+        page.evaluate("location.hash = '#/download'")
+        page.wait_for_selector("#downloadForm")
+        before = len(polls)
+        page.clock.fast_forward(16000)
+        assert page.evaluate(active) == [] and len(polls) == before
         page.close()

@@ -348,6 +348,125 @@ def test_owned_queue_cancel_during_preflight_is_realtime_and_idempotent(
         state.stop()
 
 
+def test_filtered_task_stream_matches_list_and_batches_progress_and_exports(tmp_path, monkeypatch):
+    state, client, admin, user_a, user_b = _setup_state(tmp_path, monkeypatch)
+    first, second = user_a[1]["user_id"], user_b[1]["user_id"]
+    store = state.task_store
+    batch = [
+        {"id": key, "key": f"key-{key}", "title": f"相同{key}", "owner_user_id": owner,
+         "created_at": 1234, "status": "queued", "files": [{"path": "private"}],
+         "log_tail": "diagnostic", "selected_tracks": [{"id": 7}]}
+        for key, owner in [("a", first), ("b", first), ("c", second), ("d", second)]
+    ]
+
+    async def first_event(auth, params):
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request = Request({"type": "http", "app": client.app, "state": {"auth_context": auth}},
+                          receive=receive)
+        stream = (await events(request, **params)).body_iterator
+        try:
+            return json.loads((await anext(stream)).split("data: ", 1)[1])
+        finally:
+            await stream.aclose()
+
+    def compare(auth, params, ids):
+        result = client.get("/api/tasks", params=params).json()
+        frame = asyncio.run(first_event(auth, params))
+        assert [item["id"] for item in result["data"]] == ids
+        assert frame["tasks"] == result["data"]
+        assert frame["summary"] == result["summary"]
+        assert frame["summary"]["all"] == len(ids)
+
+    try:
+        store.register_task_batch("device", batch[:3])
+        store.register_task_batch("library", batch[3:])
+        detail = client.get("/api/tasks/a").json()["data"]
+        assert detail["files"] and detail["selected_tracks"] and detail["log_tail"]
+        calls = []
+        for queue in (state.queue, state.export_queue):
+            rank = queue._queue_positions_locked
+            def counted(queue=queue, rank=rank):
+                calls.append(queue)
+                return rank()
+            monkeypatch.setattr(queue, "_queue_positions_locked", counted)
+        monkeypatch.setattr(store, "export_record", lambda *_: pytest.fail("per-card export read"))
+        query = client.get("/api/tasks?group_by_user=true").json()
+        assert len(query["grouped"]) == 2
+        assert calls == [state.queue, state.export_queue]
+        for item in query["data"]:
+            assert item["file_count"] == 1
+            assert not {"log_tail", "selected_tracks", "files"}.intersection(item)
+        owner = {"role": "admin", "user_id": admin["user"]["id"]}
+        params = {"q": "相%_", "destination": "device", "status": "queued",
+                  "sort": "finished_at", "direction": "asc"}
+        compare(owner, params, ["c", "b", "a"])
+        compare(owner, {**params, "owner_user_id": second, "q": "用户_"}, ["c"])
+        compare(owner, {"q": "key-d"}, ["d"])
+        _as(client, user_a)
+        compare({"role": "user", "user_id": first}, {**params, "owner_user_id": second}, ["b", "a"])
+        for path in ("/api/tasks", "/api/events"):
+            assert client.get(path, params={"status": "unknown"}).status_code == 400
+    finally:
+        client.close()
+        state.stop()
+
+
+def test_batch_delete_skips_retried_execution_and_preserves_new_export(client):
+    state = client.state_ref
+    queue = state.export_queue
+    path = "/api/enhancements/tasks/batch"
+    tasks = client.post("/api/download", json={
+        "bvids": ["BV0000000681", "BV0000000682"], "destination": "device",
+    }).json()["data"]
+    retried, other = [item["id"] for item in tasks]
+    for task in tasks:
+        assert wait_terminal(queue, task["id"])["status"] == "success"
+    queue._flush_notifications()
+    snapshot = client.get("/api/tasks").json()["data"]
+    fields = ("status", "finished_at", "export_created_at")
+    expected = {t["id"]: {k: t[k] for k in fields} for t in snapshot}
+    body = {"task_ids": [retried, other], "action": "delete", "expected": expected}
+    assert client.post(path, json={**body, "expected": {}}).status_code == 422
+    assert client.post(f"/api/enhancements/tasks/{retried}/retry", json={}).status_code == 200
+    assert wait_terminal(queue, retried)["status"] == "success"
+    queue._flush_notifications()
+    current = state.task_store.task_record(retried)
+    assert current["finished_at"] != expected[retried]["finished_at"]
+    response = client.post(path, json=body).json()["data"]
+    assert [t["id"] for t in response["items"]] == [other]
+    assert "已更新" in response["errors"][retried]
+    # The previous export also stays invalid if both terminal timestamps happen to match.
+    expected[retried]["finished_at"] = current["finished_at"]
+    for registered in [expected[retried]["export_created_at"], None]:
+        target = {**expected[retried], "export_created_at": registered}
+        result = client.post(path, json={
+            "task_ids": [retried], "action": "delete", "expected": {retried: target},
+        }).json()["data"]
+        assert retried in result["errors"] and not result["items"]
+    assert client.get(f"/api/exports/{retried}/download").content == b"video"
+
+
+@pytest.mark.parametrize("path", ["/api/tasks/clear-finished", "/api/enhancements/tasks/clear"])
+def test_global_cleanup_skips_task_retried_after_selection(client, monkeypatch, path):
+    state = client.state_ref
+    task_id = client.post("/api/download", json={"bvids": ["BV0000000683"]}).json()["data"][0]["id"]
+    assert wait_terminal(state.queue, task_id)["status"] == "success"
+    state.queue._flush_notifications()
+    remove = state.queue.delete_task
+
+    def retry_first(key, **kwargs):
+        state.queue.retry(key, force=True)
+        assert wait_terminal(state.queue, key)["status"] == "success"
+        return remove(key, **kwargs)
+
+    monkeypatch.setattr(state.queue, "delete_task", retry_first)
+    body = {"statuses": ["success"], "destination": "all"}
+    assert client.post(path, json=body).json()["data"]["removed"] == 0
+    assert state.task_store.task_record(task_id)["status"] == "success"
+
+
 def test_task_status_summary_aggregates_five_hundred_rows_without_loading_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -950,10 +1069,10 @@ def test_prune_ignores_same_id_retried_after_selection(client, monkeypatch, dest
     monkeypatch.setattr("app.task_store.ADMIN_TASK_HISTORY_LIMIT", 0)
     original = store._prune_terminal
 
-    def retry_before_removal(key, candidate):
+    def retry_before_removal(key, candidate, changed):
         store.prepare_retry(destination, key, {**snapshot, "status": "queued", "finished_at": None})
         append_task_log(root, key, "new attempt")
-        return original(key, candidate)
+        return original(key, candidate, changed)
 
     root = store.export_root if destination == "device" else state.runtime.media_dir
     monkeypatch.setattr(store, "_prune_terminal", retry_before_removal)

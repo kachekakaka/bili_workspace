@@ -72,42 +72,63 @@ export function creatorImportConfirmMessage({ creator, total, groupName, minHeig
   return `${name}（UID ${creator?.uid || '-'}）当前约有 ${Number(total || 0)} 条公开视频投稿。作业会以现在为截止点，固定按发布时间从新到旧遍历，忽略当前标题筛选和页面排序；目标为“${groupName || '默认分组'}”，最低清晰度为 ${quality}。媒体库已有、活动任务和删除历史会分别跳过。确认开始？`;
 }
 
-export function createCreatorImportPoller(context, onJobs, { interval = 2500 } = {}) {
+export function createCreatorImportPoller(context, onJobs, { interval = 2500, visible = true } = {}) {
   let timer = 0;
   let loading = false;
   let stopped = false;
+  let pending = false;
+  let delay = interval;
+  const enabled = () => visible && !document.hidden && !stopped && !context.signal.aborted;
 
-  const schedule = () => {
-    if (stopped || context.signal.aborted) return;
+  const clearTimer = () => {
     if (timer) window.clearTimeout(timer);
-    timer = window.setTimeout(() => void refresh({ quiet: true }), interval);
+    timer = 0;
   };
 
   const refresh = async ({ quiet = false } = {}) => {
-    if (loading || stopped || context.signal.aborted) return [];
-    if (timer) window.clearTimeout(timer);
-    timer = 0;
+    clearTimer();
+    if (!enabled()) return [];
+    if (loading) {
+      pending = true;
+      return [];
+    }
     loading = true;
+    pending = false;
     try {
       const response = await context.api('/api/bilibili/creator-imports', { signal: context.signal });
+      if (pending || !enabled()) return [];
       const jobs = response.data?.items || [];
+      delay = jobs.some(job => CREATOR_IMPORT_ACTIVE_STATUSES.includes(job.status)) ? interval : interval * 6;
       onJobs(jobs);
       return jobs;
     } catch (error) {
-      if (!quiet && error?.name !== 'AbortError') context.toast.show(error.message, 'bad');
+      if (!pending && enabled() && !quiet && error?.name !== 'AbortError') context.toast.show(error.message, 'bad');
       return [];
     } finally {
       loading = false;
-      schedule();
+      if (enabled()) {
+        if (pending) void refresh({ quiet: true });
+        else timer = window.setTimeout(() => void refresh({ quiet: true }), delay);
+      }
     }
   };
 
+  const sync = () => void refresh({ quiet: true });
+  const setVisible = value => {
+    if (visible === value) return;
+    visible = value;
+    sync();
+  };
   const stop = () => {
     stopped = true;
-    if (timer) window.clearTimeout(timer);
+    clearTimer();
+    document.removeEventListener('visibilitychange', sync);
+    window.removeEventListener('online', sync);
   };
+  document.addEventListener('visibilitychange', sync);
+  window.addEventListener('online', sync);
   context.signal.addEventListener('abort', stop, { once: true });
-  return Object.freeze({ refresh, stop });
+  return Object.freeze({ refresh, setVisible, stop });
 }
 
 export async function runCreatorImportAction(context, jobId, action) {

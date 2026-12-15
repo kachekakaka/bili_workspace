@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
+
+import pytest
 
 from app.path_safety import resolve_under
 from tests.conftest import wait_terminal
+from tests.test_creator_imports import _video, _wait_for
 
 
 def _downloaded_media(client, bvid: str) -> tuple[dict, Path]:
@@ -24,6 +28,38 @@ def _downloaded_media(client, bvid: str) -> tuple[dict, Path]:
     assert entry is not None
     target = resolve_under(client.tmp_env.download_dir, str(entry["path"]))
     return media, target
+
+
+@pytest.mark.parametrize("delete_files", [False, True])
+def test_import_respects_manual_deletion_while_waiting_for_capacity(client, monkeypatch, delete_files):
+    state = client.state_ref
+    manager = state.creator_imports
+    items = [_video(61, 190), _video(62, 180)]
+    manager._page_loader = lambda *_: {"items": items, "pages": 1, "total": 2}
+    manager._profile_loader = lambda _: {}
+    waiting, release = threading.Event(), threading.Event()
+    capacity = state.queue.import_capacity
+
+    def limited(ids):
+        if not release.is_set():
+            waiting.set()
+            return set(), 1
+        return capacity(ids)
+
+    monkeypatch.setattr(state.queue, "import_capacity", limited)
+    job, _ = manager.start(uid="123456", owner_user_id=state.task_store.default_owner_user_id(),
+                           group_id="", min_height=0)
+    assert waiting.wait(3)
+    media, target = _downloaded_media(client, items[0]["bvid"])
+    response = client.delete(f"/api/library/{media['id']}", params={"delete_files": delete_files})
+    assert response.status_code == 200 and target.exists() != delete_files
+    release.set()
+    result = _wait_for(manager, job["id"], {"completed"})
+    assert result["skipped_deleted"] == result["queued"] == 1
+    assert result["processed"] == 2
+    tasks = state.queue.list_tasks()
+    assert sorted(task["bvid"] for task in tasks) == [item["bvid"] for item in items]
+    assert wait_terminal(state.queue, next(t["id"] for t in tasks if t["bvid"] == items[1]["bvid"]))["status"] == "success"
 
 
 def test_keep_files_commits_catalog_tags_and_tombstone_together(client) -> None:
@@ -65,7 +101,17 @@ def test_backup_and_search_cannot_undo_keep_files_decision(client, monkeypatch):
     assert state.index.get(key) is None
     assert state.deletion_store.for_keys([key])[key]["files_deleted"] is False
     assert state.catalog_store.media_detail(media["id"], "local") is None
-    assert state.creator_imports._classify_existing({"bvid": key}) == "deleted"
+    # Exercise the whole import, including the check just before publication.
+    manager = state.creator_imports
+    manager._page_loader = lambda *_: {"items": [{"bvid": key}], "pages": 1, "total": 1}
+    manager._profile_loader = lambda _: {}
+    job, _ = manager.start(uid="123456", owner_user_id=state.task_store.default_owner_user_id(),
+                           group_id="", min_height=0)
+    result = _wait_for(manager, job["id"], {"completed"})
+    assert result["skipped_deleted"] == result["processed"] == 1
+    assert result["queued"] == result["failed_count"] == 0
+    assert len(state.queue.list_tasks()) == 1
+    assert state.deletion_store.for_keys([key]) and target.is_dir()
     with monkeypatch.context() as patch:
         from tests.conftest import failing_runner
 

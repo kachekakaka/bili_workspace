@@ -606,6 +606,85 @@ def test_queued_pause_is_terminal_and_cannot_be_relabelled_as_cancel(tmp_env):
         queue.stop()
 
 
+def test_import_window_and_manual_reserve_are_checked_at_publication(tmp_env, monkeypatch):
+    from tests.test_creator_imports import _manager, _start, _video, _wait_for
+
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    index = IndexStore(tmp_env.download_dir)
+    release = threading.Event()
+    def runner(*args, **kwargs):
+        release.wait(10)
+        return SimpleNamespace(returncode=1, stdout="", stderr="synthetic")
+
+    queue = TaskQueue(store, index, runner=runner, metadata_fetcher=None, max_pending=100)
+    manager = _manager(queue, lambda *_: {"total": 1, "pages": 1, "items": [_video(501, 190)]},
+                       worker_window=1)
+    full = threading.Event()
+    original = queue.enqueue
+
+    def submit(*args, **kwargs):
+        if not full.is_set():
+            original([_target(499)])
+            try:
+                return original(*args, **kwargs)
+            except queue_module.QueueFullError:
+                full.set()
+                raise
+        return original(*args, **kwargs)
+
+    try:
+        tasks = queue.enqueue([_target(i) for i in range(1, 99)])
+        monkeypatch.setattr(queue, "enqueue", submit)
+        job_id = _start(manager)
+        assert full.wait(5)
+        assert not manager.task_store.registered
+        assert queue.active_count() == 99
+        queue.cancel(tasks[-1]["id"])
+        result = _wait_for(manager, job_id, {"completed"})
+        assert result["queued"] == 1 and result["failed_count"] == 0
+        assert queue.active_count() == 99
+        assert len(manager.task_store.registered) == 1
+        original([_target(502)])
+        assert queue.active_count() == 100
+    finally:
+        manager.stop()
+        release.set()
+        queue.stop()
+
+
+@pytest.mark.parametrize("history_size", [0, 500])
+def test_import_reads_only_active_window_without_building_task_cards(tmp_env, monkeypatch, history_size):
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    history = [Task(id=f"old-{i}", key=str(i), url="test", bvid=None, force=False,
+                    status="success").to_dict() for i in range(history_size)]
+    queue = TaskQueue(store, IndexStore(tmp_env.download_dir), initial_tasks=history, max_history=1000)
+
+    class ActiveReads(dict):
+        def __getitem__(self, key):
+            assert key == active
+            return super().__getitem__(key)
+
+        def values(self):
+            pytest.fail("scanned historical tasks")
+
+        items = __iter__ = values
+
+    try:
+        with queue._cv:
+            active = queue.enqueue([_target(80)])[0]["id"]
+            with monkeypatch.context() as patch:
+                patch.setattr(queue, "_tasks", ActiveReads(queue._tasks))
+                patch.setattr(queue, "_queue_positions_locked", lambda: pytest.fail("ranking"))
+                patch.setattr(Task, "to_dict", lambda *_a, **_kw: pytest.fail("serialization"))
+                assert queue.has_active_key(_target(80).key)
+                assert not queue.has_active_key("absent")
+                assert queue.import_capacity({active, "old-1", "evicted"}) == ({active}, queue.max_pending - 1)
+            queue.cancel(active)
+            assert queue.import_capacity({active}) == (set(), queue.max_pending)
+    finally:
+        queue.stop()
+
+
 def test_unavailable_item_yields_to_other_work_and_recovers(tmp_env, monkeypatch):
     from tests.conftest import artifact_runner
 

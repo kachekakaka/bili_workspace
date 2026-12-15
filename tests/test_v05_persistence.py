@@ -8,6 +8,7 @@ import time
 from starlette.requests import Request
 
 from app.index_store import IndexStore
+from app.queue import Task
 from app.state import AppState
 from app.task_routes import events
 from tests.conftest import StaticCookieChecker, artifact_runner
@@ -110,6 +111,15 @@ def test_repair_failed_terminal_writes_publishes_one_event_without_replaying_tas
     ]
     store.register_task_batch("device", queued)
     finished_at = time.time() - 30
+    for task in queued[:2]:
+        store.persist_change("device", task["id"], {
+            **task, "status": "running", "started_at": finished_at - 5,
+        })
+        with state.export_queue._lock:
+            state.export_queue._tasks[task["id"]] = Task(
+                id=task["id"], key=task["key"], owner_user_id=owner, url="", bvid=None, force=False,
+                status="failed", phase="failed", error="failure in memory", finished_at=finished_at,
+            )
     with monkeypatch.context() as patch:
         def fail_update(*_args):
             raise sqlite3.OperationalError("busy")
@@ -119,7 +129,7 @@ def test_repair_failed_terminal_writes_publishes_one_event_without_replaying_tas
             store.persist_change("device", task["id"], {
                 **task, "status": "failed", "finished_at": finished_at,
             })
-    assert store.task_status_summary(owner)["queued"] == 3
+    assert store.task_status_summary(owner)["running"] == 2
     store.prepare_retry("device", queued[-1]["id"], queued[-1])
     count = state.export_queue.change_count()
 
@@ -132,20 +142,26 @@ def test_repair_failed_terminal_writes_publishes_one_event_without_replaying_tas
             "state": {"auth_context": {"user_id": owner, "role": "admin"}},
         }, receive=receive)
         streams = [
-            (await events(request, owner_user_id=owner, view=view)).body_iterator
-            for view in ("full", "summary")
+            (await events(request, owner_user_id=owner, view=view, status=status)).body_iterator
+            for view, status in (("full", "running"), ("full", "failed"), ("summary", "running"))
         ]
 
         async def read(stream):
             frame = await anext(stream)
             return json.loads(frame.split("data: ", 1)[1])
 
-        for stream in streams:
-            assert (await read(stream))["summary"]["queued"] == 3
+        running, failed, summary = [await read(stream) for stream in streams]
+        assert running["summary"]["running"] == summary["summary"]["running"] == 2
+        assert summary["summary"]["all"] == 3 and not failed["tasks"]
+        assert all(t["status"] == "running" and not t.get("error") for t in running["tasks"])
+        assert client.get("/api/tasks?status=running").json()["data"] == running["tasks"]
+        assert not client.get("/api/tasks?status=failed").json()["data"]
         store.retry_writes()
-        full, summary = await asyncio.wait_for(asyncio.gather(*(read(s) for s in streams)), 5)
-        assert full["summary"]["failed"] == summary["summary"]["failed"] == 2
-        assert {t["id"] for t in full["tasks"] if t["status"] == "queued"} == {"repair-c"}
+        running, failed, summary = await asyncio.wait_for(asyncio.gather(*(read(s) for s in streams)), 5)
+        assert failed["summary"]["failed"] == summary["summary"]["failed"] == 2
+        assert summary["summary"]["queued"] == 1 and not running["tasks"]
+        assert client.get("/api/tasks?status=failed").json()["data"] == failed["tasks"]
+        assert not client.get("/api/tasks?status=running").json()["data"]
         for stream in streams:
             await stream.aclose()
 

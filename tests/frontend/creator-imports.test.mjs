@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  createCreatorImportPoller,
   creatorImportCard,
   creatorImportConfirmMessage,
   creatorImportListMarkup,
@@ -71,4 +72,69 @@ test('confirmation states the one-time scope and skip rules', () => {
   assert.match(message, /媒体库已有、活动任务和删除历史/);
   assert.match(message, /收藏/);
   assert.match(message, /1080P/);
+});
+
+test('only visible panels poll, merge refreshes and recover after a stale response or network failure', async t => {
+  const timers = new Map();
+  let next = 0;
+  const original = { window: globalThis.window, document: globalThis.document };
+  t.after(() => Object.assign(globalThis, original));
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  globalThis.window = Object.assign(new EventTarget(), {
+    setTimeout(fn, ms) { timers.set(++next, { fn, ms }); return next; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  const controller = new AbortController();
+  const reads = [], snapshots = [];
+  const poller = createCreatorImportPoller({
+    signal: controller.signal,
+    api: () => new Promise((resolve, reject) => reads.push({ resolve, reject })),
+  }, jobs => snapshots.push(jobs), { visible: false });
+  const respond = async (index, items) => {
+    reads[index].resolve({ data: { items } });
+    await Promise.resolve();
+  };
+  const tick = ms => {
+    assert.equal(timers.size, 1);
+    const [id, timer] = [...timers][0];
+    assert.equal(timer.ms, ms);
+    timers.delete(id);
+    timer.fn();
+  };
+  await poller.refresh();
+  assert.equal(reads.length, 0);
+  poller.setVisible(true);
+  await respond(0, []);
+  tick(15000);
+  await respond(1, [{ status: 'discovering' }]);
+  tick(2500);
+  await poller.refresh({ quiet: true });
+  await poller.refresh({ quiet: true });
+  await respond(2, [{ status: 'old' }]);
+  assert.equal(reads.length, 4);
+  assert.equal(snapshots.length, 2);
+  await respond(3, [{ status: 'enqueuing' }]);
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('online'));
+  assert.equal(timers.size, 0);
+  assert.equal(reads.length, 4);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  reads[4].reject(new Error('offline'));
+  await Promise.resolve();
+  assert.equal(snapshots.at(-1)[0].status, 'enqueuing');
+  tick(2500);
+  await respond(5, [{ status: 'completed' }]);
+  poller.setVisible(false);
+  assert.equal(timers.size, 0);
+  poller.setVisible(true);
+  await respond(6, []);
+  window.dispatchEvent(new Event('online'));
+  controller.abort();
+  await respond(7, [{ status: 'stale' }]);
+  window.dispatchEvent(new Event('online'));
+  assert.equal(timers.size, 0);
+  assert.deepEqual(snapshots.at(-1), []);
+  assert.equal(reads.length, 8);
 });

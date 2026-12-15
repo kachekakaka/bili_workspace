@@ -5,9 +5,10 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, Callable
 
-from app.queue import BatchConflictError, QueueFullError
+from app.queue import INDEX_RECHECK_SECONDS, BatchConflictError, QueueFullError
 from app.quality import validate_min_height
 from app.search import SearchError, creator_profile, creator_submissions
 from app.urls import parse_creator_locator, parse_inputs
@@ -21,6 +22,7 @@ TERMINAL_JOB_STATUSES = frozenset(
 
 _MAX_SOURCE_PAGES = 10_000
 _DEFAULT_RETRY_DELAYS = (0.25, 1.0, 2.0)
+_RECHECK_BATCH = 20
 
 
 class CreatorImportNotFoundError(KeyError):
@@ -28,6 +30,10 @@ class CreatorImportNotFoundError(KeyError):
 
 
 class CreatorImportStateError(ValueError):
+    pass
+
+
+class _ImportStopped(Exception):
     pass
 
 
@@ -60,7 +66,8 @@ class _CreatorImportJob:
     skipped_active: int = 0
     skipped_deleted: int = 0
     failed_items: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)
-    created_task_ids: list[str] = field(default_factory=list)
+    failed_count: int = 0
+    active_task_ids: set[str] = field(default_factory=set)
     last_error: str = ""
     failure_code: str = ""
     failed_page: int | None = None
@@ -108,7 +115,7 @@ class CreatorImportManager:
         self.config_store = config_store
         self.bbdown_dir = bbdown_dir
         self.worker_window = max(1, int(worker_window))
-        self._manual_capacity_reserve = self.worker_window
+        self._manual_capacity_reserve = min(self.worker_window, self.queue.max_pending - 1)
         self._page_loader = page_loader or self._load_page
         self._profile_loader = profile_loader or self._load_profile
         self._audit_callback = audit_callback
@@ -206,14 +213,14 @@ class CreatorImportManager:
                 "title": str(value.get("title") or ""),
                 "message": str(value.get("message") or ""),
             }
-            for value in list(job.failed_items.values())[:100]
+            for value in islice(job.failed_items.values(), 100)
         ]
         processed = (
             job.queued
             + job.skipped_downloaded
             + job.skipped_active
             + job.skipped_deleted
-            + len(job.failed_items)
+            + job.failed_count
         )
         return {
             "id": job.id,
@@ -242,7 +249,7 @@ class CreatorImportManager:
             "skipped_downloaded": job.skipped_downloaded,
             "skipped_active": job.skipped_active,
             "skipped_deleted": job.skipped_deleted,
-            "failed_count": len(job.failed_items),
+            "failed_count": job.failed_count,
             "failures": failures,
             "last_error": job.last_error,
             "failure_code": job.failure_code,
@@ -332,6 +339,7 @@ class CreatorImportManager:
                 job.status = "cancelled"
                 job.phase = "cancelled"
                 job.finished_at = self._clock()
+                self._release_work(job)
                 self._trim_locked()
             else:
                 job.status = "stopping"
@@ -387,9 +395,9 @@ class CreatorImportManager:
             if self._stopped:
                 raise CreatorImportStateError("全量入库服务正在停止")
             self._ensure_uid_available_locked(job)
-            retry_items = [dict(value["item"]) for value in job.failed_items.values()]
+            job.pending_items = deque(value["item"] for value in job.failed_items.values())
             job.failed_items.clear()
-            job.pending_items = deque(retry_items)
+            job.failed_count = 0
             job.cancel_event.clear()
             job.status = "waiting"
             job.phase = "waiting"
@@ -422,6 +430,7 @@ class CreatorImportManager:
                 job.status = "cancelled"
                 job.phase = "cancelled"
                 job.finished_at = now
+                self._release_work(job)
                 self._touch_locked(job)
             self._waiting.clear()
             active = self._jobs.get(self._active_job_id)
@@ -465,6 +474,7 @@ class CreatorImportManager:
                             job.status = "failed"
                             job.phase = "failed"
                             job.failure_code = "job_failed"
+                            self._release_work(job)
                             job.last_error = self._safe_error(exc)
                             job.finished_at = self._clock()
                             self._touch_locked(job)
@@ -500,6 +510,8 @@ class CreatorImportManager:
             return
         with self._lock:
             job.status = "partial" if job.failed_items else "completed"
+            if job.status == "completed":
+                self._release_work(job)
             job.phase = job.status
             job.finished_at = self._clock()
             job.last_error = ""
@@ -511,8 +523,18 @@ class CreatorImportManager:
     def _cancelled(self, job: _CreatorImportJob) -> bool:
         return self._stopped or job.cancel_event.is_set()
 
+    @staticmethod
+    def _release_work(job: _CreatorImportJob) -> None:
+        job.pass_items.clear()
+        job.pending_items.clear()
+        job.active_task_ids.clear()
+        job.failed_items = OrderedDict(islice(job.failed_items.items(), 100))
+        for failure in job.failed_items.values():
+            failure.pop("item", None)
+
     def _finish_cancelled(self, job: _CreatorImportJob) -> None:
         with self._lock:
+            self._release_work(job)
             job.status = "cancelled"
             job.phase = "cancelled"
             job.finished_at = self._clock()
@@ -662,6 +684,7 @@ class CreatorImportManager:
                         job.status = "failed"
                         job.phase = "failed"
                         job.failure_code = "source_unstable"
+                        job.pass_items.clear()
                         job.failed_page = 1
                         job.next_page = 1
                         job.last_error = "遍历期间投稿总数持续变化，请稍后继续"
@@ -691,7 +714,8 @@ class CreatorImportManager:
                     ),
                     reverse=True,
                 )
-                job.pending_items = deque(dict(item) for item in ordered)
+                job.pending_items = deque(ordered)
+                job.pass_items.clear()
                 job.discovered = len(ordered)
                 job.discovery_complete = True
                 job.failed_page = None
@@ -701,43 +725,30 @@ class CreatorImportManager:
                 return True
         return False
 
-    def _bulk_active_count(self, job: _CreatorImportJob) -> int:
-        with self._lock:
-            task_ids = tuple(job.created_task_ids)
-        count = 0
-        for task_id in task_ids:
-            task = self.queue.get_task(task_id)
-            if task and task.get("status") in {"queued", "running"}:
-                count += 1
-        return count
-
-    def _wait_for_capacity(self, job: _CreatorImportJob) -> bool:
+    def _wait_for_capacity(self, job: _CreatorImportJob, key: str) -> bool:
+        checked_deletion = False
         while not self._cancelled(job):
-            max_pending = max(1, int(self.queue.max_pending))
-            reserve = min(self._manual_capacity_reserve, max_pending - 1)
-            bulk_ceiling = max_pending - reserve
-            if (
-                self._bulk_active_count(job) < self.worker_window
-                and self.queue.active_count() < bulk_ceiling
-            ):
+            job.active_task_ids, free = self.queue.import_capacity(job.active_task_ids)
+            if len(job.active_task_ids) < self.worker_window and free > self._manual_capacity_reserve:
                 return True
+            if not checked_deletion:
+                if key in self.deletion_store.for_keys([key]):
+                    self._record_skip(job, "deleted")
+                    return False
+                checked_deletion = True
             if job.cancel_event.wait(self._capacity_poll_seconds):
                 return False
         return False
 
     def _classify_existing(self, item: dict[str, Any]) -> str:
         key = str(item.get("bvid") or "")
-        task = self.queue.key_statuses([key]).get(key)
-        if task and task.get("status") in {"queued", "running"}:
+        if self.queue.has_active_key(key):
             return "active"
         try:
             if self.index.get_valid(key) is not None:
                 return "downloaded"
         except OSError:
-            # The queue defers this item without holding up later submissions.
-            pass
-        if key in self.deletion_store.for_keys([key]):
-            return "deleted"
+            return "deleted" if key in self.deletion_store.for_keys([key]) else "unavailable"
         return ""
 
     def _record_skip(self, job: _CreatorImportJob, category: str) -> None:
@@ -759,11 +770,14 @@ class CreatorImportManager:
                 "bvid": bvid,
                 "title": str(item.get("title") or "")[:300],
                 "message": str(message or "投稿处理失败")[:500],
-                "item": dict(item),
+                "item": item,
             }
+            job.failed_count = len(job.failed_items)
             self._touch_locked(job)
 
-    def _enqueue_one(self, job: _CreatorImportJob, item: dict[str, Any]) -> str:
+    def _enqueue_one(
+        self, job: _CreatorImportJob, item: dict[str, Any], *, defer_unavailable: bool
+    ) -> str:
         target = parse_inputs(bvids=[str(item.get("bvid") or "")], max_items=1)[0]
         metadata = {
             target.key: {
@@ -782,23 +796,32 @@ class CreatorImportManager:
         published = False
 
         def persist(items: list[dict[str, Any]]) -> None:
+            if self._cancelled(job):
+                raise _ImportStopped
             persisted_ids.extend(self.task_store.register_task_batch("library", items))
 
         try:
-            tasks = self.queue.enqueue(
-                [target],
-                force=False,
-                metadata=metadata,
-                group=job.group_name,
-                group_id=job.group_id,
-                group_folder=job.group_folder,
-                min_height=job.min_height,
-                owner_user_id=job.owner_user_id,
-                strict=True,
-                defer_unavailable=True,
-                before_publish=persist,
-            )
-            published = True
+            with self.catalog_store.mutation_lock:
+                if self._cancelled(job):
+                    raise _ImportStopped
+                if target.key in self.deletion_store.for_keys([target.key]):
+                    self._record_skip(job, "deleted")
+                    return ""
+                tasks = self.queue.enqueue(
+                    [target],
+                    force=False,
+                    metadata=metadata,
+                    group=job.group_name,
+                    group_id=job.group_id,
+                    group_folder=job.group_folder,
+                    min_height=job.min_height,
+                    owner_user_id=job.owner_user_id,
+                    reserved_slots=self._manual_capacity_reserve,
+                    strict=True,
+                    defer_unavailable=defer_unavailable,
+                    before_publish=persist,
+                )
+                published = True
         except Exception:
             if persisted_ids and not published:
                 self.task_store.rollback_registered_batch(persisted_ids)
@@ -808,49 +831,63 @@ class CreatorImportManager:
         if not task_id:
             raise ValueError("下载任务创建结果缺少标识")
         with self._lock:
-            job.created_task_ids.append(task_id)
+            job.active_task_ids.add(task_id)
             job.queued += 1
-            job.failed_items.pop(target.key, None)
             self._touch_locked(job)
         self._audit(job, "creator_import.enqueue", f"task={task_id}")
         return task_id
 
     def _enqueue_pending(self, job: _CreatorImportJob) -> None:
-        while not self._cancelled(job):
-            with self._lock:
-                if not job.pending_items:
-                    return
-                item = dict(job.pending_items[0])
+        delayed: deque[tuple[float, dict[str, Any]]] = deque()
+        rechecks = 0
+        while not self._cancelled(job) and (job.pending_items or delayed):
+            # Keep unreadable items out of the active window while other work can run.
+            # The last window can pass them to the queue for durable recovery.
+            handoff = not job.pending_items and len(delayed) <= self.worker_window
+            now = time.monotonic()
+            if delayed and (not job.pending_items or (delayed[0][0] <= now and rechecks < _RECHECK_BATCH)):
+                due, item = delayed.popleft()
+                if not handoff:
+                    wait = due - now
+                    if rechecks >= _RECHECK_BATCH:
+                        wait = max(wait, self._capacity_poll_seconds)
+                        rechecks = 0
+                    if wait > 0 and job.cancel_event.wait(wait):
+                        return
+                    rechecks += 1
+            else:
+                item = job.pending_items.popleft()
+                rechecks = 0
+            if not handoff:
+                try:
+                    category = self._classify_existing(item)
+                except Exception:
+                    self._record_item_failure(job, item, "本地作品状态暂时无法确认")
+                    continue
+                if category == "unavailable":
+                    delayed.append((time.monotonic() + INDEX_RECHECK_SECONDS, item))
+                    continue
+                if category:
+                    self._record_skip(job, category)
+                    continue
             try:
-                category = self._classify_existing(item)
-            except Exception:
-                category = ""
-                self._record_item_failure(job, item, "本地作品状态暂时无法确认")
-                with self._lock:
-                    job.pending_items.popleft()
-                continue
-            if category:
-                self._record_skip(job, category)
-                with self._lock:
-                    job.failed_items.pop(str(item.get("bvid") or ""), None)
-                    job.pending_items.popleft()
-                continue
-            if not self._wait_for_capacity(job):
+                if not self._wait_for_capacity(job, item["bvid"]):
+                    continue
+                self._enqueue_one(job, item, defer_unavailable=handoff)
+            except _ImportStopped:
                 return
-            try:
-                self._enqueue_one(job, item)
             except BatchConflictError as exc:
                 code = str((exc.reasons[0] if exc.reasons else {}).get("code") or "")
                 if code == "active_task_conflict":
                     self._record_skip(job, "active")
                 elif code == "already_downloaded":
                     self._record_skip(job, "downloaded")
+                elif code == "index_unavailable":
+                    delayed.append((time.monotonic() + INDEX_RECHECK_SECONDS, item))
                 else:
                     self._record_item_failure(job, item, str(exc))
             except QueueFullError:
+                job.pending_items.appendleft(item)
                 continue
             except Exception as exc:  # noqa: BLE001 - isolate one submission
                 self._record_item_failure(job, item, self._safe_error(exc))
-            with self._lock:
-                if job.pending_items:
-                    job.pending_items.popleft()

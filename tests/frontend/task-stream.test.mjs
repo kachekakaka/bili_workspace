@@ -5,6 +5,7 @@ import {
   createTaskStream,
   reduceTaskStreamPayload,
 } from '../../web/assets/app/core/task-stream.mjs';
+import { connectTaskList } from '../../web/assets/app/pages/tasks-impl.mjs';
 
 class FakeEventSource {
   static instances = [];
@@ -116,4 +117,39 @@ test('route abort releases a lease immediately even before a mount handle exists
     assert.equal(stream.leaseCount(), 0);
   }
   assert.equal(FakeEventSource.instances.length, 10);
+});
+
+test('a query ignores initialization, stale connections and late GETs, but accepts an empty push', async () => {
+  FakeEventSource.instances = [];
+  const stream = createTaskStream({ EventSourceImpl: FakeEventSource });
+  const requests = [], results = [];
+  const controller = new AbortController();
+  const list = connectTaskList({
+    taskStream: stream, signal: controller.signal, isCurrent: () => !controller.signal.aborted,
+    api: url => new Promise(resolve => requests.push({ url, resolve })),
+  }, tasks => results.push(tasks.map(task => task.id)));
+  const first = list.reload('status=failed');
+  const second = list.reload('status=running');
+  const [old, current] = FakeEventSource.instances;
+  assert.ok(old.closed);
+  assert.equal(stream.activeSourceCount(), 1);
+  assert.equal(current.url, '/api/events?status=running');
+  assert.equal(requests[1].url, '/api/tasks?status=running');
+  old.emit('tasks', JSON.stringify({ tasks: [{ id: 'old' }] }));
+  requests[0].resolve({ data: [{ id: 'failed' }] });
+  await first;
+  assert.deepEqual(results, []);
+  current.emit('tasks', JSON.stringify({ tasks: [{ id: 'fresh' }] }));
+  requests[1].resolve({ data: [{ id: 'late' }] });
+  await second;
+  assert.deepEqual(results, [['fresh']]);
+  const third = list.reload('status=running');
+  assert.equal(FakeEventSource.instances.length, 2);
+  current.emit('tasks', JSON.stringify({ tasks: [] }));
+  controller.abort();
+  requests[2].resolve({ data: [{ id: 'after-exit' }] });
+  await third;
+  assert.deepEqual(results, [['fresh'], []]);
+  assert.equal(stream.leaseCount(), 0);
+  assert.ok(current.closed);
 });

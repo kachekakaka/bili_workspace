@@ -31,10 +31,10 @@ export function reduceTaskStreamPayload(previous, payload, receivedAt = Date.now
   });
 }
 
-function modeUrl(url, mode) {
-  if (mode === 'full') return url;
+function modeUrl(url, mode, query) {
+  if (mode === 'full' && !query) return url;
   const separator = url.includes('?') ? '&' : '?';
-  return `${url}${separator}view=summary`;
+  return `${url}${separator}${mode === 'summary' ? 'view=summary' : query}`;
 }
 
 export function createTaskStream({
@@ -45,6 +45,7 @@ export function createTaskStream({
 } = {}) {
   let source = null;
   let sourceMode = '';
+  let sourceUrl = '';
   let connection = 'idle';
   let legacyRelease = null;
   const snapshots = new Map([
@@ -67,12 +68,6 @@ export function createTaskStream({
     connection = value;
     for (const listener of [...connectionListeners]) listener(connection);
   };
-  const desiredMode = () => {
-    const modes = new Set(leases.values());
-    if (modes.has('full')) return 'full';
-    if (modes.has('summary')) return 'summary';
-    return '';
-  };
   const closeSource = () => {
     source?.close();
     source = null;
@@ -80,19 +75,25 @@ export function createTaskStream({
   };
 
   const reconcile = () => {
-    const desired = desiredMode();
-    if (!desired) {
+    let lease;
+    for (const item of leases.values()) {
+      if (!lease || item.mode === 'full') lease = item;
+    }
+    if (!lease) {
       closeSource();
       setConnection('closed');
       return null;
     }
-    if (source && sourceMode === desired) return source;
+    const desired = lease.mode;
+    const nextUrl = modeUrl(url, desired, lease.query);
+    if (source && sourceMode === desired && sourceUrl === nextUrl) return source;
     closeSource();
     if (typeof EventSourceImpl !== 'function') throw new TypeError('EventSource is unavailable');
     snapshots.set(desired, emptySnapshot(desired));
     emitSnapshot(desired);
     sourceMode = desired;
-    source = new EventSourceImpl(modeUrl(url, desired));
+    sourceUrl = nextUrl;
+    source = new EventSourceImpl(nextUrl);
     setConnection('connecting');
     const current = source;
     const currentMode = desired;
@@ -117,11 +118,11 @@ export function createTaskStream({
     return source;
   };
 
-  const acquire = (mode = 'full', { signal } = {}) => {
+  const acquire = (mode = 'full', { signal, query = '' } = {}) => {
     if (!MODES.has(mode)) throw new TypeError(`unsupported task stream mode: ${mode}`);
     if (signal?.aborted) return once();
     const token = Symbol(mode);
-    leases.set(token, mode);
+    leases.set(token, { mode, query });
     let release = null;
     const onAbort = () => release?.();
     release = once(() => {

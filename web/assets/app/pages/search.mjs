@@ -196,6 +196,7 @@ export async function mount(root, context) {
   context.commit(() => root.replaceChildren(host));
   const creatorMount = await mountSubmissionBrowser(creatorRoot, context, {
     surface: 'admin-search-creator',
+    visible: searchState.discoveryMode === 'creator',
     allowNameSearch: true,
     normalUser: false,
     groups,
@@ -208,6 +209,7 @@ export async function mount(root, context) {
     const mode = searchState.discoveryMode === 'creator' ? 'creator' : 'keyword';
     host.querySelector('[data-search-keyword-pane]').classList.toggle('hidden', mode !== 'keyword');
     creatorRoot.classList.toggle('hidden', mode !== 'creator');
+    creatorMount.setVisible(mode === 'creator');
     for (const button of host.querySelectorAll('[data-search-discovery-mode]')) {
       button.classList.toggle('active', button.dataset.searchDiscoveryMode === mode);
     }

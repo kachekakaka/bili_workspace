@@ -168,6 +168,7 @@ function updateEverywhere(state, sourceKey, patch) {
 
 export async function mountSubmissionBrowser(root, context, {
   surface = 'creator',
+  visible = true,
   allowNameSearch = false,
   normalUser = !context.session.isAdmin(),
   groups = [],
@@ -213,7 +214,7 @@ export async function mountSubmissionBrowser(root, context, {
     ? createCreatorImportPoller(context, jobs => {
       importJobs = jobs;
       renderImportPanel();
-    })
+    }, { visible: visible && state.destination === 'library' })
     : null;
 
   const assignTags = async (item, values) => {
@@ -725,6 +726,7 @@ export async function mountSubmissionBrowser(root, context, {
       renderResults();
     } else if (event.target.matches('[data-submission-destination]')) {
       state.destination = event.target.value === 'device' ? 'device' : 'library';
+      importPoller?.setVisible(visible && state.destination === 'library');
       syncStaticControls();
       if (state.uid) void loadWithScan(state.page || 1);
     } else if (event.target.matches('[data-submission-group]')) {
@@ -884,6 +886,10 @@ export async function mountSubmissionBrowser(root, context, {
   void importPoller?.refresh();
 
   return Object.freeze({
+    setVisible(value) {
+      visible = value;
+      importPoller?.setVisible(visible && state.destination === 'library');
+    },
     selectionCount: () => state.selected.size,
     clearSelection: () => {
       state.selected.clear();

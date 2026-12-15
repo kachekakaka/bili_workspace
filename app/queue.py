@@ -45,6 +45,8 @@ from app.quality import (
 from app.task_logs import append_task_log, delete_task_log, read_task_log
 from app.urls import Target
 
+INDEX_RECHECK_SECONDS = 5
+
 
 class QueueFullError(ValueError):
     pass
@@ -169,9 +171,28 @@ class Task:
             "preferred_quality": self.preferred_quality,
         }
 
-    def to_dict(self, *, queue_position: int | None = None) -> dict[str, Any]:
+    def progress_fields(self, queue_position: int | None) -> dict[str, Any]:
         end = self.finished_at or (time.time() if self.started_at else None)
         elapsed = max(0.0, end - self.started_at) if end and self.started_at else None
+        return {
+            "phase": self.phase,
+            "phase_label": self.phase_label,
+            "progress_percent": self.progress_percent,
+            "progress_known": self.progress_percent is not None,
+            "speed_text": self.speed_text,
+            "eta_text": self.eta_text,
+            "downloaded_bytes": self.downloaded_bytes,
+            "total_bytes": self.total_bytes,
+            "current_part": self.current_part,
+            "part_total": self.part_total,
+            "progress_message": self.progress_message,
+            "queue_position": queue_position,
+            "error": self.error,
+            "elapsed_sec": round(elapsed, 3) if elapsed is not None else None,
+            "last_heartbeat": self.last_heartbeat,
+        }
+
+    def to_dict(self, *, queue_position: int | None = None) -> dict[str, Any]:
         total_size = sum(
             int(item.get("size") or 0) for item in self.files if isinstance(item, dict)
         )
@@ -219,19 +240,7 @@ class Task:
             "selected_tracks": [dict(item) for item in self.selected_tracks],
             "effective_dfn_priority": self.effective_dfn_priority,
             "quality_error": self.quality_error,
-            "phase": self.phase,
-            "phase_label": self.phase_label,
-            "progress_percent": self.progress_percent,
-            "progress_known": self.progress_percent is not None,
-            "speed_text": self.speed_text,
-            "eta_text": self.eta_text,
-            "downloaded_bytes": self.downloaded_bytes,
-            "total_bytes": self.total_bytes,
-            "current_part": self.current_part,
-            "part_total": self.part_total,
-            "progress_message": self.progress_message,
-            "queue_position": queue_position,
-            "error": self.error,
+            **self.progress_fields(queue_position),
             "log_tail": self.log_tail,
             "log_size": self.log_size,
             "log_available": self.log_size > 0,
@@ -242,8 +251,6 @@ class Task:
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "elapsed_sec": round(elapsed, 3) if elapsed is not None else None,
-            "last_heartbeat": self.last_heartbeat,
         }
 
 
@@ -287,6 +294,7 @@ class TaskQueue:
         self._deferred: dict[str, float] = {}
         self._tasks: dict[str, Task] = {}
         self._order: deque[str] = deque()
+        # Exactly one event per active task, including delayed and stopping tasks.
         self._cancel_events: dict[str, threading.Event] = {}
         self._pause_requested: set[str] = set()
         self._stop = False
@@ -329,6 +337,8 @@ class TaskQueue:
         self._change_count += 1
 
     def _notify_locked(self, task: Task | None, *, task_id: str = "") -> None:
+        if task is not None and task.status in TERMINAL_STATUSES:
+            self._cancel_events.pop(task.id, None)
         self._pending_notifications.append(
             (task.id if task else task_id, task.to_dict() if task else None)
         )
@@ -374,7 +384,18 @@ class TaskQueue:
 
     def active_count(self) -> int:
         with self._lock:
-            return sum(1 for task in self._tasks.values() if task.status in ("queued", "running"))
+            return len(self._cancel_events)
+
+    def import_capacity(self, task_ids: set[str]) -> tuple[set[str], int]:
+        with self._lock:
+            return (
+                {key for key in task_ids if key in self._cancel_events},
+                self.max_pending - len(self._cancel_events),
+            )
+
+    def has_active_key(self, key: str) -> bool:
+        with self._lock:
+            return any(self._tasks[task_id].key == key for task_id in self._cancel_events)
 
     def _queue_key(self, owner_user_id: str, source_key: str) -> str:
         source = str(source_key or "")
@@ -396,12 +417,7 @@ class TaskQueue:
     def active_count_for_owner(self, owner_user_id: str) -> int:
         owner = str(owner_user_id or "")
         with self._lock:
-            return sum(
-                1
-                for task in self._tasks.values()
-                if task.owner_user_id == owner
-                and task.status in {"queued", "running"}
-            )
+            return sum(self._tasks[key].owner_user_id == owner for key in self._cancel_events)
 
     def groups(self) -> list[str]:
         cfg = self.config_store.get()
@@ -504,6 +520,21 @@ class TaskQueue:
                 return None
             positions = self._queue_positions_locked()
             return task.to_dict(queue_position=positions.get(task_id))
+
+    def merge_progress(self, records: list[dict[str, Any]]) -> None:
+        """Only augment the execution selected by SQL, even during a delayed write."""
+        if not records:
+            return
+        with self._lock:
+            positions = self._queue_positions_locked()
+            for row in records:
+                task = self._tasks.get(row["id"])
+                if (
+                    task and task.status == row["status"]
+                    and task.started_at == row["started_at"]
+                    and task.finished_at == row["finished_at"]
+                ):
+                    row.update(task.progress_fields(positions.get(task.id)))
 
     def key_statuses(
         self,
@@ -645,6 +676,7 @@ class TaskQueue:
         retry_of: str = "",
         owner_user_id: str = "",
         owner_active_limit: int | None = None,
+        reserved_slots: int = 0,
         strict: bool = False,
         defer_unavailable: bool = False,
         before_publish: Callable[[list[dict[str, Any]]], None] | None = None,
@@ -676,9 +708,7 @@ class TaskQueue:
             effective_min_height = validate_min_height(
                 min_height, default=cfg.default_min_height
             )
-            active_keys = {
-                task.key for task in self._tasks.values() if task.status in ("queued", "running")
-            }
+            active_keys = {self._tasks[key].key for key in self._cancel_events}
 
             plans: list[tuple[Target, str, dict[str, Any] | None]] = []
             unavailable: set[str] = set()
@@ -731,21 +761,14 @@ class TaskQueue:
                 if conflicts:
                     raise BatchConflictError(conflicts)
 
-            active = sum(
-                1 for task in self._tasks.values() if task.status in ("queued", "running")
-            )
-            if active + queue_needed > self.max_pending:
+            active = len(self._cancel_events)
+            if active + queue_needed > self.max_pending - reserved_slots:
                 raise QueueFullError(
                     f"队列容量不足：当前 {active} 个活动任务，本次需新增 {queue_needed} 个，"
                     f"上限 {self.max_pending} 个"
                 )
             if owner_active_limit is not None:
-                owner_active = sum(
-                    1
-                    for task in self._tasks.values()
-                    if task.owner_user_id == owner
-                    and task.status in {"queued", "running"}
-                )
+                owner_active = self.active_count_for_owner(owner)
                 if owner_active + queue_needed > max(0, int(owner_active_limit)):
                     raise QueueFullError(
                         f"当前账号已有 {owner_active} 个活动任务，本次需新增 {queue_needed} 个，"
@@ -988,18 +1011,9 @@ class TaskQueue:
                 raise KeyError("任务不存在")
             if task.status not in TERMINAL_STATUSES:
                 raise ValueError("任务尚未结束，不能重新排队")
-            if any(
-                other.id != task.id
-                and other.key == task.key
-                and other.status in {"queued", "running"}
-                for other in self._tasks.values()
-            ):
+            if self.has_active_key(task.key):
                 raise ValueError("同一作品已有排队或下载中的任务")
-            active = sum(
-                1
-                for item in self._tasks.values()
-                if item.status in {"queued", "running"}
-            )
+            active = len(self._cancel_events)
             if active >= self.max_pending:
                 raise QueueFullError(f"队列已满，上限 {self.max_pending} 个活动任务")
 
@@ -1261,7 +1275,7 @@ class TaskQueue:
                 try:
                     existing = self.index.get_valid(task.key)
                 except OSError:
-                    self._deferred[task_id] = now + 5
+                    self._deferred[task_id] = now + INDEX_RECHECK_SECONDS
                     self._pending.append(task_id)
                     continue
                 except ValueError as exc:

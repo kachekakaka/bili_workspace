@@ -23,7 +23,6 @@ const viewState = {
   summary: {},
   users: [],
   selected: new Set(),
-  signatures: new Map(),
   ownerUserId: '',
   status: '',
   destination: '',
@@ -36,7 +35,6 @@ const viewState = {
 
 export function clearTaskPageSessionState() {
   viewState.selected.clear();
-  viewState.signatures.clear();
   Object.assign(viewState, {
     data: [],
     summary: {},
@@ -104,36 +102,6 @@ function taskStatusClass(task) {
   return 'neutral';
 }
 
-export function filterAndSortTasks(items, filters, admin) {
-  const query = String(filters.q || '').trim().toLowerCase();
-  const result = (Array.isArray(items) ? items : []).filter(task => {
-    const effectiveStatus = isPausedTask(task) ? 'cancelled' : task.status;
-    if (filters.status && effectiveStatus !== filters.status) return false;
-    if (admin && filters.ownerUserId && String(task.owner_user_id || '') !== String(filters.ownerUserId)) return false;
-    if (admin && filters.destination && task.destination !== filters.destination) return false;
-    if (query) {
-      const text = [
-        task.title, task.display_title, task.bvid, task.key, task.group,
-        task.error, task.progress_message, ownerLabel(task),
-      ].join(' ').toLowerCase();
-      if (!text.includes(query)) return false;
-    }
-    return true;
-  });
-  const direction = filters.direction === 'asc' ? 1 : -1;
-  const sort = TASK_SORTS.has(filters.sort) ? filters.sort : 'created_at';
-  return result.sort((a, b) => {
-    const values = {
-      created_at: [Number(a.created_at || 0), Number(b.created_at || 0)],
-      finished_at: [Number(a.finished_at || 0), Number(b.finished_at || 0)],
-      user: [ownerLabel(a).toLowerCase(), ownerLabel(b).toLowerCase()],
-      status: [String(a.status || ''), String(b.status || '')],
-      destination: [String(a.destination || ''), String(b.destination || '')],
-    }[sort];
-    return (values[0] < values[1] ? -1 : values[0] > values[1] ? 1 : 0) * direction;
-  });
-}
-
 function filterMarkup(admin) {
   const adminFields = admin ? `<div class="enh-select-shell" data-icon="♙" title="按任务拥有者筛选"><select id="enhTaskOwner" class="select">${userOptions(viewState.ownerUserId)}</select></div>
     <div class="enh-select-shell" data-icon="⇩" title="按下载目标筛选"><select id="enhTaskDestination" class="select"><option value="">全部目标</option><option value="library">媒体库</option><option value="device">设备导出</option></select></div>` : '';
@@ -143,7 +111,7 @@ function filterMarkup(admin) {
     ${adminFields}
     <div class="enh-select-shell" data-icon="◉" title="按任务状态筛选"><select id="enhTaskStatus" class="select"><option value="">全部状态</option><option value="running">下载中</option><option value="queued">排队中</option><option value="success">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option><option value="skipped">已跳过</option></select></div>
     ${sortFields}
-    <div class="enh-input-shell enh-task-query-shell" data-icon="⌕"><input id="enhTaskQuery" class="input" value="${esc(viewState.q)}" placeholder="搜索标题、BV、分组、错误或进度"></div>
+    <div class="enh-input-shell enh-task-query-shell" data-icon="⌕"><input id="enhTaskQuery" class="input" maxlength="200" value="${esc(viewState.q)}" placeholder="搜索标题、BV、源键、用户名或显示名"></div>
     <button type="button" id="enhTaskResetFilters" class="icon-button enh-filter-reset" title="清除筛选" aria-label="清除筛选">×</button>
   </div>${admin ? `<label class="enh-task-group-toggle"><input type="checkbox" id="enhTaskGroupByUser" ${viewState.groupByUser ? 'checked' : ''}> 按用户分组显示</label>` : ''}`;
 }
@@ -156,13 +124,9 @@ function taskCard(task, admin) {
   const size = task.downloaded_bytes != null ? `${formatBytes(task.downloaded_bytes)}${task.total_bytes ? ` / ${formatBytes(task.total_bytes)}` : ''}` : '';
   const part = task.part_total ? `分 P ${task.current_part || '?'} / ${task.part_total}` : '';
   const quality = [task.selected_quality, task.selected_resolution, task.selected_codec, task.selected_fps].filter(Boolean).join(' · ');
-  const exportReady = task.destination === 'device' && task.status === 'success' && task.export_state !== 'downloaded';
+  const exportReady = task.destination === 'device' && task.export_available;
   const owner = admin ? `<div class="enh-task-owner">用户：${esc(ownerLabel(task))}</div>` : '';
   return `<div class="task-main"><div class="toolbar"><label class="enh-task-selector"><input type="checkbox" data-task-select="${esc(task.id)}" ${selected ? 'checked' : ''}> 选择</label><span class="badge ${taskStatusClass(task)}">${esc(taskStatusLabel(task))}</span><span class="badge ${task.destination === 'device' ? 'warn' : 'brand'}">${esc(task.destination_label || (task.destination === 'device' ? '设备导出' : '媒体库'))}</span>${task.selected_quality ? `<span class="badge neutral">${esc(task.selected_quality)}</span>` : ''}</div>${owner}<div class="task-title" style="margin-top:9px">${esc(task.display_title || task.title || task.bvid || task.key)}</div><div class="task-sub"><span>${esc(task.bvid || task.key)}</span>${task.destination === 'library' ? `<span>分组：${esc(task.group || '未分组')}</span>` : ''}<span>最低：${esc(task.min_height_label || task.min_height || '不限制')}</span><span>${task.preferred_quality ? `指定：${esc(task.preferred_quality)}` : '自动最高'}</span>${task.duration ? `<span>时长：${esc(task.duration)}</span>` : ''}${part ? `<span>${esc(part)}</span>` : ''}<span>${esc(task.phase_label || '')}</span>${task.created_at ? `<span>创建：${esc(formatDate(task.created_at))}</span>` : ''}</div><div class="enh-task-meta">${size ? `<span>当前大小 <strong>${esc(size)}</strong></span>` : ''}${task.speed_text ? `<span>速度 <strong>${esc(task.speed_text)}</strong></span>` : ''}${task.eta_text ? `<span>剩余 <strong>${esc(task.eta_text)}</strong></span>` : ''}${percent != null ? `<span>进度 <strong>${percent.toFixed(percent >= 10 ? 0 : 1)}%</strong></span>` : ''}${task.queue_position ? `<span>队列位置 <strong>${task.queue_position}</strong></span>` : ''}${task.elapsed_sec ? `<span>耗时 <strong>${Math.round(task.elapsed_sec)} 秒</strong></span>` : ''}</div>${quality ? `<div class="metric-foot" style="margin-top:7px">实际：${esc(quality)}</div>` : ''}${active ? `<div class="progress ${percent == null ? 'indeterminate' : ''}" title="${esc(task.progress_message || task.phase_label || '')}"><span style="width:${percent == null ? 38 : percent}%"></span></div>` : ''}${paused && size ? `<div class="progress"><span style="width:${percent == null ? 0 : percent}%"></span></div>` : ''}${task.progress_message && active ? `<div class="metric-foot enh-progress-message">${esc(task.progress_message)}</div>` : ''}${task.error && ['failed', 'cancelled'].includes(task.status) ? `<div class="notice ${paused ? 'warn' : 'bad'}" style="margin-top:10px">${esc(task.error)}</div>` : ''}</div><div class="task-side"><button type="button" class="btn small" data-task-log="${esc(task.id)}">日志</button>${active && !stopping ? `<button type="button" class="btn small" data-task-action="pause" data-task-action-id="${esc(task.id)}">暂停</button><button type="button" class="btn danger small" data-task-action="cancel" data-task-action-id="${esc(task.id)}">取消</button>` : ''}${paused ? `<button type="button" class="btn primary small" data-task-action="resume" data-task-action-id="${esc(task.id)}">继续</button><button type="button" class="btn small" data-task-edit-retry="${esc(task.id)}">编辑后重试</button>` : ''}${task.status === 'failed' || (task.status === 'cancelled' && !paused) ? `<button type="button" class="btn primary small" data-task-action="retry" data-task-action-id="${esc(task.id)}">重试</button><button type="button" class="btn small" data-task-edit-retry="${esc(task.id)}">编辑画质</button>` : ''}${terminal && !active ? `<button type="button" class="btn danger small" data-task-action="delete" data-task-action-id="${esc(task.id)}">删除记录</button>` : ''}${admin && task.destination === 'library' && task.status === 'success' ? `<button type="button" class="btn small" data-task-library="${esc(task.bvid || task.key)}">作品库</button>` : ''}${exportReady ? `<a class="btn primary small" href="/api/exports/${encodeURIComponent(task.id)}/download">下载到设备</a><button type="button" class="btn danger small" data-task-discard-export="${esc(task.id)}">删除临时文件</button>` : ''}</div></div>`;
-}
-
-function taskArticle(task, admin) {
-  return `<article class="task-card" data-task-id="${esc(task.id)}" data-owner-user-id="${esc(task.owner_user_id || '')}">${taskCard(task, admin)}</article>`;
 }
 
 function taskSignature(task) {
@@ -173,34 +137,182 @@ function taskSignature(task) {
     task.phase_label, task.queue_position, task.error, task.export_state,
     task.display_title, task.title, task.group, task.elapsed_sec,
     task.current_part, task.part_total, task.quality_summary,
+    task.export_available, ownerLabel(task), task.destination_label, task.min_height_label,
+    task.min_height, task.preferred_quality, task.duration, task.created_at, task.bvid, task.key,
   ]);
 }
 
-function groupedMarkup(tasks, admin) {
-  const groups = new Map();
-  for (const task of tasks) {
-    const key = String(task.owner_user_id || 'unknown');
-    if (!groups.has(key)) groups.set(key, { label: ownerLabel(task), items: [] });
-    groups.get(key).items.push(task);
-  }
-  return [...groups.values()].map(group => `<section class="enh-task-user-group"><div class="enh-task-user-group-head"><h3>${esc(group.label)}</h3><span class="badge neutral">${group.items.length} 个任务</span></div><div class="task-list">${group.items.map(task => taskArticle(task, admin)).join('')}</div></section>`).join('');
-}
-
-function queryString(admin) {
+export function taskQuery(filters, admin) {
   const params = new URLSearchParams();
-  if (admin && viewState.ownerUserId) params.set('owner_user_id', viewState.ownerUserId);
-  if (viewState.status) params.set('status', viewState.status);
-  if (admin && viewState.destination) params.set('destination', viewState.destination);
-  if (viewState.q) params.set('q', viewState.q);
-  if (admin) {
-    params.set('sort', TASK_SORTS.has(viewState.sort) ? viewState.sort : 'created_at');
-    params.set('direction', viewState.direction === 'asc' ? 'asc' : 'desc');
-    if (viewState.groupByUser) params.set('group_by_user', 'true');
-  }
+  if (admin && filters.ownerUserId) params.set('owner_user_id', filters.ownerUserId);
+  if (TASK_STATUSES.has(filters.status)) params.set('status', filters.status);
+  if (admin && filters.destination) params.set('destination', filters.destination);
+  if (filters.q?.trim()) params.set('q', filters.q.trim());
+  if (admin && TASK_SORTS.has(filters.sort) && filters.sort !== 'created_at') params.set('sort', filters.sort);
+  if (admin && filters.direction === 'asc') params.set('direction', 'asc');
   return params.toString();
 }
 
-export async function mount(root, context) {
+export function connectTaskList(context, onResult) {
+  let query = null;
+  let revision = 0;
+  let release;
+  const unsubscribe = context.taskStream.subscribe(snapshot => {
+    if (!snapshot.receivedAt || !context.isCurrent()) return;
+    revision++;
+    onResult(snapshot.tasks, snapshot.summary);
+  }, { mode: 'full' });
+  const dispose = once(() => {
+    revision++;
+    unsubscribe();
+    release?.();
+  });
+  context.signal.addEventListener('abort', dispose, { once: true });
+  const reload = async next => {
+    if (!context.isCurrent()) return;
+    if (query !== next) {
+      query = next;
+      const previous = release;
+      release = context.taskStream.acquire('full', { signal: context.signal, query });
+      previous?.();
+    }
+    const request = ++revision;
+    try {
+      const response = await context.api(`/api/tasks${query ? `?${query}` : ''}`, { signal: context.signal });
+      if (request === revision && context.isCurrent()) onResult(response.data || [], response.summary || {});
+    } catch (error) {
+      if (request === revision && context.isCurrent()) context.toast.show(error.message, 'bad');
+    }
+  };
+  return { reload, dispose };
+}
+
+function eligible(task, action, failedOnly) {
+  if (failedOnly) return task.status === 'failed';
+  if (action === 'delete' || action === 'retry') return ['success', 'skipped', 'failed', 'cancelled'].includes(task.status);
+  const state = taskActionState(task);
+  if (action === 'cancel') return state.canCancel;
+  if (action === 'pause') return state.canPause;
+  return action === 'resume' && state.canResume;
+}
+
+export async function submitTaskBatch(context, action, ids, currentTasks, reload, failedOnly = false) {
+  const selected = new Set(ids);
+  const targets = new Map();
+  for (const task of currentTasks()) {
+    if (!selected.has(task.id) || !eligible(task, action, failedOnly)) continue;
+    let expected;
+    if (action === 'delete') {
+      expected = { status: task.status, finished_at: task.finished_at ?? null };
+      if (task.destination === 'device') expected.export_created_at = task.export_created_at ?? null;
+    }
+    targets.set(task.id, expected);
+  }
+  if (!targets.size) {
+    context.toast.show(failedOnly ? '当前没有失败任务' : '请先勾选可执行此操作的任务', 'warn');
+    return;
+  }
+  if (targets.size > 100) {
+    context.toast.show('一次最多处理 100 个任务，请缩小筛选范围或减少勾选', 'warn');
+    return;
+  }
+  if (failedOnly || ['delete', 'cancel'].includes(action)) {
+    const accepted = await context.confirm(failedOnly ? {
+      title: '重试全部失败任务', message: `确定原地重试当前结果中的 ${targets.size} 个失败任务吗？`, confirmLabel: '全部重试',
+    } : {
+      title: action === 'delete' ? '删除任务记录' : '取消任务',
+      message: `确定对选中的 ${targets.size} 个任务执行“${action === 'delete' ? '删除记录' : '取消'}”吗？`,
+      confirmLabel: action === 'delete' ? '删除' : '取消任务',
+      danger: true,
+    });
+    if (!accepted || !context.isCurrent()) return;
+    const valid = new Set(currentTasks().filter(task => eligible(task, action, failedOnly)).map(task => task.id));
+    for (const id of targets.keys()) if (!valid.has(id)) targets.delete(id);
+    if (!targets.size) {
+      context.toast.show('任务状态已更新，请重新选择', 'warn');
+      await reload();
+      return;
+    }
+  }
+  const body = { task_ids: [...targets.keys()], action, force: false, min_height: null, preferred_quality: null };
+  if (action === 'delete') body.expected = Object.fromEntries(targets);
+  return context.api('/api/enhancements/tasks/batch', { method: 'POST', body, signal: context.signal });
+}
+
+function renderTaskCards(results, admin) {
+  const cards = new Map();
+  const sections = new Map();
+  return tasks => {
+    if (!tasks.length) {
+      results.innerHTML = '<div class="empty">没有符合条件的任务</div>';
+      cards.clear();
+      sections.clear();
+      return;
+    }
+    const grouped = admin && viewState.groupByUser;
+    const groups = new Map();
+    const ids = new Set();
+    for (const task of tasks) {
+      const key = grouped ? task.owner_user_id : null;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(task);
+      ids.add(task.id);
+    }
+    for (const [id, card] of cards) {
+      if (ids.has(id)) continue;
+      card.node.remove();
+      cards.delete(id);
+    }
+    for (const [key, section] of sections) {
+      if (groups.has(key)) continue;
+      section.node.remove();
+      sections.delete(key);
+    }
+    if (!sections.size) results.replaceChildren();
+    let nextSection = results.firstElementChild;
+    for (const [key, items] of groups) {
+      if (!sections.has(key)) {
+        const list = document.createElement('div');
+        list.className = 'task-list';
+        const node = grouped ? document.createElement('section') : list;
+        if (grouped) {
+          node.className = 'enh-task-user-group';
+          node.innerHTML = '<div class="enh-task-user-group-head"><h3></h3><span class="badge neutral"></span></div>';
+          node.append(list);
+        }
+        sections.set(key, { node, list });
+      }
+      const { node, list } = sections.get(key);
+      if (grouped) {
+        node.querySelector('h3').textContent = ownerLabel(items[0]);
+        node.querySelector('.badge').textContent = `${items.length} 个任务`;
+      }
+      if (node !== nextSection) results.insertBefore(node, nextSection);
+      nextSection = node.nextElementSibling;
+      let next = list.firstElementChild;
+      for (const task of items) {
+        const signature = taskSignature(task);
+        let card = cards.get(task.id);
+        if (!card || card.signature !== signature) {
+          const article = document.createElement('article');
+          article.className = 'task-card';
+          article.dataset.taskId = task.id;
+          article.dataset.ownerUserId = task.owner_user_id || '';
+          article.innerHTML = taskCard(task, admin);
+          if (card?.node === next) next = next.nextElementSibling;
+          card?.node.remove();
+          card = { node: article, signature, input: article.querySelector('[data-task-select]') };
+          cards.set(task.id, card);
+        }
+        card.input.checked = viewState.selected.has(task.id);
+        if (card.node !== next) list.insertBefore(card.node, next);
+        next = card.node.nextElementSibling;
+      }
+    }
+  };
+}
+
+export async function mount(root, context, requestedOwner = '') {
   const admin = context.session.isAdmin();
   const host = document.createElement('div');
   host.innerHTML = `<div data-enhanced-view="tasks" data-task-role="${admin ? 'admin' : 'user'}">
@@ -208,7 +320,6 @@ export async function mount(root, context) {
     <section id="enhTaskResults" style="margin-top:16px"><div class="loading-card">正在读取任务…</div></section>
   </div>`;
   context.commit(() => root.replaceChildren(host));
-  const releaseStream = context.taskStream.acquire('full', { signal: context.signal });
 
   const results = host.querySelector('#enhTaskResults');
   const summaryNode = host.querySelector('#enhTaskSummary');
@@ -230,80 +341,26 @@ export async function mount(root, context) {
     })
     : null;
   renderImports();
-  const visibleTasks = () => filterAndSortTasks(viewState.data, viewState, admin);
-  const renderResults = () => {
-    if (!context.isCurrent()) return;
-    const tasks = visibleTasks();
-    const validIds = new Set(viewState.data.map(task => task.id));
-    for (const id of [...viewState.selected]) if (!validIds.has(id)) viewState.selected.delete(id);
+  const renderCards = renderTaskCards(results, admin);
+  let loaded = false;
+  viewState.data = [];
+  const renderSummary = () => {
+    if (!context.isCurrent() || !loaded) return;
     const summary = viewState.summary || {};
     const connectionNote = ['reconnecting', 'error'].includes(viewState.connection) ? ' · 实时连接正在重连' : '';
     summaryNode.textContent = `共 ${summary.all ?? viewState.data.length} 个 · 排队 ${summary.queued || 0} · 下载 ${summary.running || 0} · 失败 ${summary.failed || 0} · 已选择 ${viewState.selected.size}${connectionNote}`;
-    if (admin && viewState.groupByUser) {
-      results.innerHTML = tasks.length ? groupedMarkup(tasks, admin) : '<div class="empty">没有符合条件的任务</div>';
-      viewState.signatures = new Map();
-      return;
-    }
-    if (!tasks.length) {
-      results.innerHTML = '<div class="empty">没有符合条件的任务</div>';
-      viewState.signatures = new Map();
-      return;
-    }
-    let list = results.querySelector('.task-list');
-    if (!list) {
-      list = document.createElement('div');
-      list.className = 'task-list';
-      results.replaceChildren(list);
-    }
-    const nextSignatures = new Map();
-    const existing = new Map();
-    for (const node of [...list.children]) {
-      if (node.dataset.taskId) existing.set(node.dataset.taskId, node);
-    }
-    let anchor = null;
-    for (const task of tasks) {
-      const signature = taskSignature(task);
-      nextSignatures.set(task.id, signature);
-      const node = existing.get(task.id);
-      if (node && viewState.signatures.get(task.id) === signature) {
-        anchor = node;
-        continue;
-      }
-      const card = document.createElement('article');
-      card.className = 'task-card';
-      card.dataset.taskId = task.id;
-      card.dataset.ownerUserId = task.owner_user_id || '';
-      card.innerHTML = taskCard(task, admin);
-      if (node) {
-        list.replaceChild(card, node);
-      } else if (anchor) {
-        anchor.after(card);
-      } else {
-        list.prepend(card);
-      }
-      anchor = card;
-    }
-    for (const node of [...list.children]) {
-      if (!nextSignatures.has(node.dataset.taskId)) node.remove();
-    }
-    for (const input of list.querySelectorAll('[data-task-select]')) {
-      input.checked = viewState.selected.has(input.dataset.taskSelect);
-    }
-    viewState.signatures = nextSignatures;
   };
-
-  const reload = async () => {
-    const query = queryString(admin);
-    const response = await context.api(`/api/tasks${query ? `?${query}` : ''}`, { signal: context.signal });
-    viewState.data = response.data || [];
-    viewState.summary = response.summary || {};
-    viewState.signatures = new Map();
-    renderResults();
+  const renderResults = () => {
+    if (!context.isCurrent() || !loaded) return;
+    renderSummary();
+    renderCards(viewState.data);
   };
 
   if (admin) {
     const usersResponse = await context.api('/api/admin/users', { signal: context.signal });
+    if (!context.isCurrent()) return;
     viewState.users = usersResponse.data?.items || [];
+    if (requestedOwner && viewState.users.some(user => user.id === requestedOwner)) viewState.ownerUserId = requestedOwner;
   } else {
     viewState.users = [];
     viewState.ownerUserId = '';
@@ -319,9 +376,27 @@ export async function mount(root, context) {
     host.querySelector('#enhTaskDirection').value = viewState.direction === 'asc' ? 'asc' : 'desc';
   }
 
-  const updateFilter = async (key, value) => {
+  const list = connectTaskList(context, (tasks, summary) => {
+    loaded = true;
+    results.hidden = false;
+    viewState.data = tasks;
+    viewState.summary = summary;
+    const validIds = new Set(tasks.map(task => task.id));
+    for (const id of viewState.selected) if (!validIds.has(id)) viewState.selected.delete(id);
+    renderResults();
+  });
+  const reload = () => list.reload(taskQuery(viewState, admin));
+  const changeQuery = () => {
+    loaded = false;
+    viewState.data = [];
+    results.hidden = true;
+    summaryNode.textContent = '正在读取任务…';
+    return reload();
+  };
+  const updateFilter = (key, value) => {
+    const previous = taskQuery(viewState, admin);
     viewState[key] = value;
-    await reload();
+    if (previous !== taskQuery(viewState, admin)) return changeQuery();
   };
   host.querySelector('#enhTaskStatus').addEventListener('change', event => void updateFilter('status', event.currentTarget.value), { signal: context.signal });
   host.querySelector('#enhTaskQuery').addEventListener('change', event => void updateFilter('q', event.currentTarget.value.trim()), { signal: context.signal });
@@ -341,8 +416,16 @@ export async function mount(root, context) {
     }, { signal: context.signal });
   }
   host.querySelector('#enhTaskResetFilters').addEventListener('click', () => {
-    Object.assign(viewState, { status: '', destination: '', q: '', ownerUserId: '', sort: 'created_at', direction: 'desc', groupByUser: false });
-    void context.remount();
+    const defaults = { status: '', destination: '', q: '', ownerUserId: '', sort: 'created_at', direction: 'desc', groupByUser: false };
+    for (const [id, key] of Object.entries({ Status: 'status', Destination: 'destination', Query: 'q', Owner: 'ownerUserId', Sort: 'sort', Direction: 'direction' })) {
+      const field = host.querySelector(`#enhTask${id}`);
+      if (field) field.value = defaults[key];
+    }
+    if (admin) host.querySelector('#enhTaskGroupByUser').checked = false;
+    const previous = taskQuery(viewState, admin);
+    Object.assign(viewState, defaults);
+    if (previous) void changeQuery();
+    else renderResults();
   }, { signal: context.signal });
 
   const singleTaskAction = async (taskId, action, body = {}) => {
@@ -363,29 +446,15 @@ export async function mount(root, context) {
     }
   };
 
-  const batchTaskAction = async (action, ids = [...viewState.selected]) => {
-    const unique = [...new Set(ids)].filter(Boolean);
-    if (!unique.length) {
-      context.toast.show('请先勾选任务', 'warn');
-      return;
-    }
-    if (['delete', 'cancel'].includes(action)) {
-      const accepted = await context.confirm({
-        title: action === 'delete' ? '删除任务记录' : '取消任务',
-        message: `确定对选中的 ${unique.length} 个任务执行“${action === 'delete' ? '删除记录' : '取消'}”吗？`,
-        confirmLabel: action === 'delete' ? '删除' : '取消任务',
-        danger: true,
-      });
-      if (!accepted) return;
-    }
+  const batchTaskAction = async (action, failedOnly = false) => {
+    const ids = failedOnly ? viewState.data.map(task => task.id) : viewState.selected;
     try {
-      const response = await context.api('/api/enhancements/tasks/batch', {
-        method: 'POST', body: { task_ids: unique, action, force: false, min_height: null, preferred_quality: null },
-      });
+      const response = await submitTaskBatch(context, action, ids, () => viewState.data, reload, failedOnly);
+      if (!response || !context.isCurrent()) return;
       const done = response.data?.items?.length || 0;
-      const errors = Object.keys(response.data?.errors || {}).length;
-      if (action === 'delete') for (const id of unique) viewState.selected.delete(id);
-      context.toast.show(`已处理 ${done} 个任务${errors ? `，${errors} 个失败` : ''}`, errors ? 'warn' : 'good');
+      const errors = Object.values(response.data?.errors || {});
+      if (action === 'delete') for (const task of response.data.items) viewState.selected.delete(task.id);
+      context.toast.show(`已处理 ${done} 个任务${errors.length ? `，${errors.length} 个未处理（${errors[0]}）` : ''}`, errors.length ? 'warn' : 'good');
       await reload();
     } catch (error) {
       context.toast.show(error.message, 'bad');
@@ -513,7 +582,7 @@ export async function mount(root, context) {
     if (!input) return;
     if (input.checked) viewState.selected.add(input.dataset.taskSelect);
     else viewState.selected.delete(input.dataset.taskSelect);
-    renderResults();
+    renderSummary();
   }, { signal: context.signal });
 
   host.addEventListener('click', async event => {
@@ -522,7 +591,7 @@ export async function mount(root, context) {
     if (button.dataset.creatorImportAction !== undefined) {
       await handleCreatorImportAction(button);
     } else if (button.id === 'enhTaskSelectVisible') {
-      for (const task of visibleTasks()) viewState.selected.add(task.id);
+      for (const task of viewState.data) viewState.selected.add(task.id);
       renderResults();
     } else if (button.id === 'enhTaskSelectFailed') {
       for (const task of viewState.data) if (['failed', 'cancelled'].includes(task.status)) viewState.selected.add(task.id);
@@ -533,9 +602,7 @@ export async function mount(root, context) {
     } else if (button.dataset.enhTaskBatch) {
       await batchTaskAction(button.dataset.enhTaskBatch);
     } else if (button.id === 'enhTaskRetryAllFailed') {
-      const ids = viewState.data.filter(task => task.status === 'failed').map(task => task.id);
-      if (!ids.length) context.toast.show('当前没有失败任务', 'warn');
-      else if (await context.confirm({ title: '重试全部失败任务', message: `确定原地重试全部 ${ids.length} 个失败任务吗？`, confirmLabel: '全部重试' })) await batchTaskAction('retry', ids);
+      await batchTaskAction('retry', true);
     } else if (button.id === 'enhTaskClearFailed') {
       const accepted = await context.confirm({ title: '清理任务记录', message: '确定清理所有失败和已取消任务记录吗？媒体库中的已完成文件不会删除。', confirmLabel: '清理', danger: true });
       if (!accepted) return;
@@ -571,23 +638,17 @@ export async function mount(root, context) {
     }
   }, { signal: context.signal });
 
-  const unsubscribeTasks = context.taskStream.subscribe(snapshot => {
-    viewState.data = [...(snapshot.tasks || [])];
-    viewState.summary = { ...(snapshot.summary || {}) };
-    renderResults();
-  }, { mode: 'full' });
   const unsubscribeConnection = context.taskStream.subscribeConnection(connection => {
     viewState.connection = connection;
-    renderResults();
+    renderSummary();
   }, { immediate: true });
 
   await reload();
   void importPoller?.refresh();
   return Object.freeze({
     dispose: once(() => {
-      unsubscribeTasks();
+      list.dispose();
       unsubscribeConnection();
-      releaseStream();
       importPoller?.stop();
     }),
   });
