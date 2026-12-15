@@ -1,14 +1,13 @@
 # T-BILIBILI-LIVE：真实 Bilibili 影响域验证
 
-本套件是 Windows 本地 `affected_only` 验证，只证明当前源码或受影响候选与真实 Bilibili 的关键成功链。普通 pytest、T-PROJECT 与 CI 仍只使用虚构凭据和模拟响应。
+本套件是 Windows 本地 `affected_only` 验证，只证明当前源码或受影响候选与真实 Bilibili 的关键成功链。普通 pytest 和 T-PROJECT 使用虚构凭据和模拟响应。CI、Linux 和 macOS 不读取本地授权、固定场景或真实凭据，也不执行本套件。
 
 ## 授权和准备
 
-仓库长期真测授权位于当前 Git common directory 的 `bili-workspace/automatic-live-test.json`。它严格绑定 `project_id=bili_workspace`、凭据源和隔离测试根；同仓库 worktree 共享，clone、commit 和 push 不携带。只有维护者明确要求创建该文件才形成持续授权，删除文件即撤销。格式见本手册的[文件与字段合同](#文件与字段合同)。
-
-授权绑定的凭据源还必须已有 `.bili-workspace-data-root.json`、普通文件 `config/bbdown/BBDown.data`，以及提供固定 UID/八个 BV 的 `.bili-workspace-live-test.json` 场景文件。场景文件不再单独代表仓库授权；运行器不会创建它、扫描数据根或读取其他业务文件。自动入口从仓库本地授权取得两个根，显式入口仍要求调用者同时提供 `-DataRoot` 和绝对 `BILI_TEST_ROOT`。
-
-隔离测试根必须是专用仓库外目录，不得位于 `%LOCALAPPDATA%`，也不得与仓库或凭据源互相包含。每次运行会在其下新增唯一 run；产品、工具与浏览器子进程的 `HOME`、`USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、临时目录和 .NET 缓存均重定向到该 run。非通过结果会保留整个 run，成功结果只删除其中全部 `BBDown.data` 副本。
+1. 自动入口从维护者明确要求创建且仍有效的[仓库本地授权](#文件与字段合同)取得凭据源和测试根，并核对来源的 `.bili-workspace-data-root.json` 身份标记。删除授权文件即撤销持续授权。显式入口须有本次授权，同时指定绝对路径 `-DataRoot` 和 `BILI_TEST_ROOT`。
+2. 两种入口均只读固定场景 `.bili-workspace-live-test.json`，并将普通文件 `config/bbdown/BBDown.data` 复制到隔离运行目录。场景本身不授权。运行器不得创建授权或场景、扫描凭据源、改写来源或读取白名单以外的配置、数据库、媒体等文件。
+3. 按[文件与字段合同](#文件与字段合同)核对隔离根。每次只创建一个带通用所有权标记的新 run，产品、工具、浏览器 profile、下载和日志都在其中。子进程的 `HOME`、`USERPROFILE`、`LOCALAPPDATA`、`APPDATA`、临时目录和 .NET 缓存均重定向到该 run。
+4. 运行前核对[资源上限及保留条件](#上限结果和清理)和[响应记录边界](#真实响应边界)。候选构建、完整测试、基线写回、删除仓库外运行目录及 Git 操作须分别明确授权。
 
 ## 文件与字段合同
 
@@ -24,7 +23,7 @@
 | `results/fixture-candidate/*.json` | 完整结构的确定性脱敏候选；保留非动态字段名、嵌套、类型、null 与不同数组元素结构，真实值替换为固定有效占位值；真实值出现在字段名时安全停止，普通真测只写 run、不写仓库 |
 | 候选 live-session 文件 | 固定为 `results/candidate-live-ready.json`、`results/candidate-live-result.json` 和 `runtime/candidate-live.stop`；只接受候选 EXE 所在 `run/candidate` 的父级所有权与真链摘要，不接受凭据源路径；就绪与结果记录必须回显外部编排器一次性 256-bit 会话令牌的 SHA-256，明文令牌只经候选进程环境传入并在启动后移除 |
 
-`summary.json` 的 `status` 只使用 `passed`、`failed`、`blocked`、`inconclusive`、`not_run`。`fixture_drift` 非空且产品行为尚可时仍为 `inconclusive`；只有显式 `refresh-fixtures` 维护动作可以把已验证候选写入 `SoftwareTesting/bilibili_live/fixtures/`。成功 run 删除全部凭据副本，其他状态保留整个 run；满 72 小时不触发自动删除。
+`summary.json` 的 `status` 使用[测试协议的五种结果](../PROTOCOL.md#registry-与结果)。结构变化、资源上限与清理的判定见下文。
 
 ## 入口和影响域
 
@@ -35,7 +34,7 @@ pwsh -File scripts/windows/run-bilibili-live.ps1 `
   -Impact discovery
 ```
 
-需要绕过仓库本地默认值进行一次显式运行时，仍可使用：
+已取得逐次授权时，显式指定两个根。
 
 ```powershell
 $env:BILI_TEST_ROOT = 'E:\bili-workspace-live-runs'
@@ -44,28 +43,43 @@ pwsh -File scripts/windows/run-bilibili-live.ps1 `
   -Impact discovery
 ```
 
-`-Impact` 的选择如下：
+根据本次改动选择覆盖所需步骤的 `-Impact`，各级已包含前一级，无需逐级重复运行。执行时机见[真实 Bilibili 验证顺序](../PROTOCOL.md#真实-bilibili-验证顺序)。
 
-| 值 | 真实阶段 |
-| --- | --- |
-| `discovery` | 登录、UP 主名称搜索、资料、投稿分页、同 UID 八项、公开封面与响应结构 |
-| `download` | discovery，加画质预检、严格 8 项批量、至少一项完整下载和入库 |
-| `browser` | download，加真实页面名称搜索、封面、跨页选择、取消全量入库确认、概览鼠标/键盘入口 |
-| `playback` | browser，加已入库媒体实际 Range 打开验证 |
+| 值 | 受影响的功能 | 真实验证范围 |
+| --- | --- | --- |
+| `discovery` | 登录、Cookie、WBI、搜索、资料、投稿、封面或元数据适配 | 登录、UP 主名称搜索、资料、投稿分页、同 UID 八项、公开封面与响应结构 |
+| `download` | 下载工具、画质、任务队列、批量、全量入库、媒体索引、作品库或概览的后端链路 | discovery，加画质预检、严格 8 项批量、至少一项完整下载和入库 |
+| `browser` | 直接消费这些结果的页面、作品库或概览交互 | download，加真实页面名称搜索、封面、跨页选择、取消全量入库确认、概览鼠标和键盘入口 |
+| `playback` | 媒体播放链 | browser，加已入库媒体实际 Range 打开验证 |
 
-普通开发验证使用 `-Target source`；下载阶段默认复制、自检当前正式 EXE，但只借它在 run 内展开已校验的 BBDown/FFmpeg，实际产品代码继续运行当前源码，因此普通源码改动不需要重新打包。需要验证另一份既有候选工具时，可在非 `discovery` 的源码目标显式传入 `-ToolProviderRecord <candidate-build.json>`。只有启动器、冻结资源、内嵌 Web 或工具布局受影响，且已经另行构建候选时，才使用 `-Target candidate -CandidateRecord <build.json>`；供后续真链使用的候选须由 T-LAUNCHER 的 `--keep-candidate` 明确保留。入口只复制并测试候选，不构建、不晋升、不改写正式 EXE 或规范记录，原候选 staging 的后续精确清理由 T-LAUNCHER 授权与所有权规则承接。
+固定场景从该 UID 已有下载记录选取较短作品。发现阶段逐一核对真实投稿归属，目标缺失、不可用或归属不符时记 `blocked`，由维护者更新场景，运行器不替换目标。
 
-首次运行没有跟踪结构基线，或以后发现结构漂移时，会在 discovery 后以 `inconclusive` 停止，并在 run 的 `results/fixture-candidate/` 生成完整脱敏候选。review 后如明确授权写回，运行：
+`download` 通过 HTTP API 提交，`browser` 和 `playback` 通过浏览器提交。全量入库只打开确认后取消，实际下载走固定样本的严格批量入口。调度、容量等待、取消和恢复用模拟测试覆盖。
+
+- `-Target source` 验证当前源码。下载阶段默认复制并自检现有正式 EXE，仅借它在 run 内展开 BBDown 和 FFmpeg。非 `discovery` 场景也可用 `-ToolProviderRecord <candidate-build.json>` 指定既有候选提供工具。借用工具无法证明源码已打包，内嵌输入变化仍须另行完成 [T-LAUNCHER 候选验证](../launcher/README.md#windows-单文件候选)。
+- 启动器、冻结资源、内嵌 Web 或工具布局受影响时，在源码验证之外增加 `-Target candidate -CandidateRecord <build.json>`。候选须经独立授权构建并用 `--keep-candidate` 保留。真测入口只复制和测试候选，不构建、不晋升、不改写正式 EXE 或构建记录。原候选目录按 T-LAUNCHER 的授权与所有权规则精确清理。
+
+源码目标的 `discovery` 直接调用适配器，核对真实公开响应和基线后即结束。候选目标的 `discovery` 通过该阶段后还会启动候选，核对产品登录、UID 解析和封面。两者均不提交下载。
+
+源码进入下载阶段时以认证模式在 `127.0.0.1` 启动隔离服务，媒体、工具与配置路径使用本次 run 的接线，并在 run 内初始化临时管理员会话。Windows venv 使用直接解释器进程保留项目依赖，使就绪文件的 PID 与受控进程一致。
+
+## 脱敏基线刷新
+
+缺少结构基线或公开响应结构变化时，若产品行为仍正常，运行器在 discovery 后以 `inconclusive` 停止，在 run 的 `results/fixture-candidate/` 生成完整脱敏候选。结构变化已破坏产品合同时记 `failed`。普通真测不会写入仓库。审查候选并取得明确写回授权后，使用以下维护命令。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -X utf8 -m tools.bilibili_live refresh-fixtures --run-root '<精确 run 路径>'
 ```
 
-写回后先运行相关模拟测试，再重新执行真链。`tests/test_bilibili_live_fixtures.py` 会在尚无基线时明确跳过；四类基线一旦写回，就逐个把全部结构变体送入当前名称搜索、UP 主资料、投稿和作品详情适配器，防止后续模拟又退回手工最小响应。刷新命令不提交或推送。
+写回 `SoftwareTesting/bilibili_live/fixtures/` 后复核差异，先运行消费这些数据的模拟测试，再重新验证真链。`tests/test_bilibili_live_fixtures.py` 在没有基线时明确跳过。有基线时把全部结构变体送入名称搜索、UP 主资料、投稿和作品详情适配器。刷新命令不提交或推送。
 
 ## 上限、结果和清理
 
-下载固定并发 1，最多尝试固定场景中的 8 项；总运行 15 分钟、run 增长 2 GiB、开始下载前至少 5 GiB 可用空间。提交前会依据 BBDown 返回的共同画质、大小或码率，在剩余预算内为每项选择明确档位；完成后核对实际画质。上限到达时只通过 API 取消本次任务并等待本次拥有的进程；已有至少一项完整成功时可以通过，否则为 `inconclusive`。真实产品合同错误为 `failed`，登录、网络、风控、工具、磁盘或浏览器环境不足为 `blocked`。
+下载并发固定为 1，最多尝试固定场景的 8 项。总运行上限 15 分钟、run 增长上限 2 GiB，开始下载前至少有 5 GiB 可用空间。提交前依据 BBDown 返回的共同画质、大小或码率，在剩余预算内为每项选择明确档位。完成后核对实际画质和入库结果。
+
+达到上限时只通过 API 取消本次任务，等待自有进程退出，记录实际完成数和停止原因。下载链至少一项完整成功且其余必需阶段通过才可记 `passed`，上限前无一完成记 `inconclusive`。产品合同错误记 `failed`，登录、网络、风控、工具、磁盘或浏览器前置不足记 `blocked`。
+
+通过时删除 run 内全部 `BBDown.data` 副本。未通过时保留整个 run，其中可能包含凭据副本。满 72 小时仅取得人工清理资格，不自动删除。
 
 只读列举满 72 小时的自有真链 run：
 
@@ -82,7 +96,7 @@ pwsh -File scripts/windows/run-bilibili-live.ps1 `
   --data-root '<凭据源根>'
 ```
 
-72 小时只是人工清理资格，不是自动期限。命令不会删除测试根、凭据源或相邻目录。
+删除前重新核对所有权、年龄、与测试根的直接父子关系、重解析点和工作区及凭据源边界。只删除指定 run，保留测试根、凭据源和相邻目录。
 
 ## 真实响应边界
 

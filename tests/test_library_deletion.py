@@ -50,6 +50,35 @@ def test_keep_files_commits_catalog_tags_and_tombstone_together(client) -> None:
     assert tombstone["files_deleted"] is False
 
 
+def test_backup_and_search_cannot_undo_keep_files_decision(client, monkeypatch):
+    key = "BVKEEPFILE02"
+    media, target = _downloaded_media(client, key)
+    state = client.state_ref
+    assert client.delete(f"/api/library/{media['id']}", params={"delete_files": "false"}).status_code == 200
+    state.index.path.unlink()
+    state.catalog_store.sync_index()
+    monkeypatch.setattr("app.routes.search_videos", lambda *_args, **_kwargs: {
+        "items": [{"bvid": key, "title": "kept"}], "page": 1, "pages": 1, "total": 1,
+    })
+    item = client.get("/api/search", params={"q": "kept", "fresh": True}).json()["data"]["items"][0]
+    assert item["local_status"] == "deleted" and target.exists()
+    assert state.index.get(key) is None
+    assert state.deletion_store.for_keys([key])[key]["files_deleted"] is False
+    assert state.catalog_store.media_detail(media["id"], "local") is None
+    assert state.creator_imports._classify_existing({"bvid": key}) == "deleted"
+    with monkeypatch.context() as patch:
+        from tests.conftest import failing_runner
+
+        patch.setattr(state.queue, "runner", failing_runner)
+        failed = client.post("/api/download", json={"bvids": [key], "force": True})
+        assert wait_terminal(state.queue, failed.json()["data"][0]["id"])["status"] == "failed"
+    assert state.deletion_store.for_keys([key]) and target.is_dir()
+    response = client.post("/api/download", json={"bvids": [key], "force": True, "min_height": 0})
+    assert wait_terminal(state.queue, response.json()["data"][0]["id"])["status"] == "success"
+    state.catalog_store.sync_index()
+    assert not state.deletion_store.for_keys([key])
+
+
 def test_partial_file_failure_does_not_commit_logical_delete_and_can_retry(
     client,
     monkeypatch,

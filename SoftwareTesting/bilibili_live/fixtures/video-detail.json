@@ -1,0 +1,284 @@
+{
+  "kind": "video-detail",
+  "schema_version": 1,
+  "variants": [
+    {
+      "code": 0,
+      "data": {
+        "aid": 1,
+        "argue_info": {
+          "argue_link": "",
+          "argue_msg": "text",
+          "argue_type": 1
+        },
+        "bvid": "BV1TEST00001",
+        "cid": 1,
+        "copyright": 1,
+        "ctime": 1700000000,
+        "desc": "text",
+        "desc_v2": [
+          {
+            "biz_id": 1,
+            "raw_text": "text",
+            "type": 1
+          }
+        ],
+        "dimension": {
+          "height": 1,
+          "rotate": 1,
+          "width": 1
+        },
+        "disable_show_up_info": false,
+        "duration": 60,
+        "dynamic": "",
+        "enable_vt": 1,
+        "honor_reply": {},
+        "is_chargeable_season": false,
+        "is_hua_sheng": false,
+        "is_season_display": false,
+        "is_story": false,
+        "is_story_play": 1,
+        "is_upower_exclusive": false,
+        "is_upower_exclusive_with_qa": false,
+        "is_upower_play": false,
+        "is_upower_preview": false,
+        "is_view_self": false,
+        "like_icon": "",
+        "need_jump_bv": false,
+        "no_cache": false,
+        "owner": {
+          "face": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+          "mid": 10001,
+          "name": "text"
+        },
+        "pages": [
+          {
+            "cid": 1,
+            "ctime": 1700000000,
+            "dimension": {
+              "height": 1,
+              "rotate": 1,
+              "width": 1
+            },
+            "duration": 60,
+            "first_frame": "text",
+            "from": "text",
+            "page": 1,
+            "part": "text",
+            "vid": "",
+            "weblink": ""
+          }
+        ],
+        "pic": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+        "premiere": null,
+        "pubdate": 1700000000,
+        "rights": {
+          "arc_pay": 1,
+          "autoplay": 1,
+          "bp": 1,
+          "clean_mode": 1,
+          "download": 1,
+          "elec": 1,
+          "free_watch": 1,
+          "hd5": 1,
+          "is_360": 1,
+          "is_cooperation": 1,
+          "is_stein_gate": 1,
+          "movie": 1,
+          "no_background": 1,
+          "no_reprint": 1,
+          "no_share": 1,
+          "pay": 1,
+          "ugc_pay": 1,
+          "ugc_pay_preview": 1
+        },
+        "stat": {
+          "aid": 1,
+          "coin": 1,
+          "danmaku": 1,
+          "dislike": 1,
+          "evaluation": "",
+          "favorite": 1,
+          "his_rank": 1,
+          "like": 1,
+          "now_rank": 1,
+          "reply": 1,
+          "share": 1,
+          "view": 1,
+          "vt": 1
+        },
+        "state": 1,
+        "subtitle": {
+          "allow_submit": false,
+          "list": []
+        },
+        "teenage_mode": 1,
+        "tid": 1,
+        "tid_v2": 1,
+        "title": "text",
+        "tname": "",
+        "tname_v2": "",
+        "user_garb": {
+          "url_image_ani_cut": ""
+        },
+        "videos": 1,
+        "vt_display": ""
+      },
+      "message": "text",
+      "ttl": 1
+    },
+    {
+      "code": 0,
+      "data": {
+        "aid": 1,
+        "argue_info": {
+          "argue_link": "",
+          "argue_msg": "text",
+          "argue_type": 1
+        },
+        "bvid": "BV1TEST00001",
+        "cid": 1,
+        "copyright": 1,
+        "ctime": 1700000000,
+        "desc": "text",
+        "desc_v2": [
+          {
+            "biz_id": 1,
+            "raw_text": "text",
+            "type": 1
+          }
+        ],
+        "dimension": {
+          "height": 1,
+          "rotate": 1,
+          "width": 1
+        },
+        "disable_show_up_info": false,
+        "duration": 60,
+        "dynamic": "",
+        "enable_vt": 1,
+        "honor_reply": {},
+        "is_chargeable_season": false,
+        "is_hua_sheng": false,
+        "is_season_display": false,
+        "is_story": false,
+        "is_story_play": 1,
+        "is_upower_exclusive": false,
+        "is_upower_exclusive_with_qa": false,
+        "is_upower_play": false,
+        "is_upower_preview": false,
+        "is_view_self": false,
+        "like_icon": "",
+        "need_jump_bv": false,
+        "no_cache": false,
+        "owner": {
+          "face": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+          "mid": 10001,
+          "name": "text"
+        },
+        "pages": [
+          {
+            "cid": 1,
+            "ctime": 1700000000,
+            "dimension": {
+              "height": 1,
+              "rotate": 1,
+              "width": 1
+            },
+            "duration": 60,
+            "first_frame": "text",
+            "from": "text",
+            "page": 1,
+            "part": "text",
+            "vid": "",
+            "weblink": ""
+          }
+        ],
+        "pic": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+        "premiere": null,
+        "pubdate": 1700000000,
+        "rights": {
+          "arc_pay": 1,
+          "autoplay": 1,
+          "bp": 1,
+          "clean_mode": 1,
+          "download": 1,
+          "elec": 1,
+          "free_watch": 1,
+          "hd5": 1,
+          "is_360": 1,
+          "is_cooperation": 1,
+          "is_stein_gate": 1,
+          "movie": 1,
+          "no_background": 1,
+          "no_reprint": 1,
+          "no_share": 1,
+          "pay": 1,
+          "ugc_pay": 1,
+          "ugc_pay_preview": 1
+        },
+        "stat": {
+          "aid": 1,
+          "coin": 1,
+          "danmaku": 1,
+          "dislike": 1,
+          "evaluation": "",
+          "favorite": 1,
+          "his_rank": 1,
+          "like": 1,
+          "now_rank": 1,
+          "reply": 1,
+          "share": 1,
+          "view": 1,
+          "vt": 1
+        },
+        "state": 1,
+        "subtitle": {
+          "allow_submit": false,
+          "list": [
+            {
+              "ai_status": 1,
+              "ai_type": 1,
+              "author": {
+                "birthday": 1,
+                "face": "",
+                "handle": "",
+                "in_reg_audit": 1,
+                "is_deleted": 1,
+                "is_fake_account": 1,
+                "is_senior_member": 1,
+                "mid": 10001,
+                "name": "",
+                "name_render": null,
+                "rank": 1,
+                "sex": "",
+                "sign": ""
+              },
+              "id": 1,
+              "id_str": "text",
+              "is_lock": false,
+              "lan": "text",
+              "lan_doc": "text",
+              "subtitle_height": null,
+              "subtitle_url": "",
+              "type": 1
+            }
+          ]
+        },
+        "teenage_mode": 1,
+        "tid": 1,
+        "tid_v2": 1,
+        "title": "text",
+        "tname": "",
+        "tname_v2": "",
+        "user_garb": {
+          "url_image_ani_cut": ""
+        },
+        "videos": 1,
+        "vt_display": ""
+      },
+      "message": "text",
+      "ttl": 1
+    }
+  ]
+}

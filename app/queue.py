@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable
 
 from app.artifacts import (
     cleanup_work_dir,
+    export_relative_path,
     final_relative_path,
     infer_title,
     prepare_work_dir,
@@ -107,6 +108,7 @@ class Task:
     output_path: str = ""
     files: list[dict[str, Any]] = field(default_factory=list)
     retry_of: str = ""
+    _retry_index_time: float | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
@@ -181,6 +183,10 @@ class Task:
             "key": public_key,
             "source_key": public_key,
             "_queue_key": self.key,
+            **(
+                {"_retry_index_time": self._retry_index_time}
+                if self._retry_index_time and self.status == "queued" else {}
+            ),
             "url": self.url,
             "bvid": self.bvid,
             "force": self.force,
@@ -278,6 +284,7 @@ class TaskQueue:
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
         self._pending: deque[str] = deque()
+        self._deferred: dict[str, float] = {}
         self._tasks: dict[str, Task] = {}
         self._order: deque[str] = deque()
         self._cancel_events: dict[str, threading.Event] = {}
@@ -301,7 +308,10 @@ class TaskQueue:
             if task.status == "queued":
                 self._pending.append(task.id)
                 self._cancel_events[task.id] = threading.Event()
-            self._notify_locked(task)
+                if not task.force:
+                    self._deferred[task.id] = 0
+            if task.status != snapshot.get("status"):
+                self._notify_locked(task)
         self._trim_history_locked()
         self._flush_notifications()
         self._workers = [
@@ -345,6 +355,10 @@ class TaskQueue:
     def change_count(self) -> int:
         with self._lock:
             return self._change_count
+
+    def notify_repaired(self) -> None:
+        with self._lock:
+            self._bump_change_locked()
 
     def stop(self) -> None:
         with self._cv:
@@ -558,6 +572,7 @@ class TaskQueue:
             event = self._cancel_events.setdefault(task_id, threading.Event())
             if task.status == "queued":
                 event.set()
+                self._deferred.pop(task_id, None)
                 try:
                     self._pending.remove(task_id)
                 except ValueError:
@@ -631,6 +646,7 @@ class TaskQueue:
         owner_user_id: str = "",
         owner_active_limit: int | None = None,
         strict: bool = False,
+        defer_unavailable: bool = False,
         before_publish: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> list[dict[str, Any]]:
         owner = str(owner_user_id or self.default_owner_user_id)
@@ -665,18 +681,21 @@ class TaskQueue:
             }
 
             plans: list[tuple[Target, str, dict[str, Any] | None]] = []
+            unavailable: set[str] = set()
             queue_needed = 0
             for target in targets:
                 if target.key in active_keys:
                     plans.append((target, "active-duplicate", None))
                     continue
                 if not force:
-                    valid = self.index.get_valid(target.key)
+                    try:
+                        valid = self.index.get_valid(target.key)
+                    except OSError:
+                        unavailable.add(target.key)
+                        valid = None
                     if valid is not None:
                         plans.append((target, "indexed", valid))
                         continue
-                    if self.index.get(target.key) is not None:
-                        self.index.discard_entry(target.key)
                 plans.append((target, "queue", None))
                 queue_needed += 1
                 active_keys.add(target.key)
@@ -684,6 +703,13 @@ class TaskQueue:
             if strict:
                 conflicts = []
                 for target, action, _entry in plans:
+                    if target.key in unavailable and not defer_unavailable:
+                        conflicts.append({
+                            "source_key": source_by_queue_key[target.key],
+                            "code": "index_unavailable",
+                            "message": "暂时无法确认已有媒体，未创建任务",
+                        })
+                        continue
                     if action == "queue":
                         continue
                     source_key = source_by_queue_key.get(target.key, target.key)
@@ -878,14 +904,21 @@ class TaskQueue:
                 for task in created:
                     self._tasks[task.id] = task
                     self._order.append(task.id)
-                    self._notify_locked(task)
+                    if before_publish is None:
+                        self._notify_locked(task)
                     if task.status == "queued":
                         self._cancel_events[task.id] = threading.Event()
+                        if task.key in unavailable:
+                            self._deferred[task.id] = time.monotonic() + 1
                         self._pending.append(task.id)
+                if before_publish is not None and created:
+                    # The whole batch is already durable. Publish one change without re-saving it.
+                    self._bump_change_locked()
             except BaseException:
                 published = set(published_ids)
                 for task_id in published_ids:
                     self._tasks.pop(task_id, None)
+                    self._deferred.pop(task_id, None)
                     self._cancel_events.pop(task_id, None)
                     self._pause_requested.discard(task_id)
                     try:
@@ -923,12 +956,34 @@ class TaskQueue:
         force: bool = False,
         min_height: int | None = None,
         preferred_quality: str | None = None,
+        before_publish: Callable[[dict[str, Any]], None] | None = None,
+        snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Reset a terminal task and enqueue the same identity again."""
-        cleanup: tuple[Path, str, str] | None = None
-        task_to_log: Task | None = None
+        # Finish older durable notifications before preparing the next attempt.
+        # Use the same notification -> queue lock order as the normal flusher.
+        with self._notification_lock:
+            self._flush_notifications()
+            return self._retry_prepared(
+                task_id, force=force, min_height=min_height,
+                preferred_quality=preferred_quality, before_publish=before_publish,
+                snapshot=snapshot,
+            )
+
+    def _retry_prepared(
+        self,
+        task_id: str,
+        *,
+        force: bool,
+        min_height: int | None,
+        preferred_quality: str | None,
+        before_publish: Callable[[dict[str, Any]], None] | None,
+        snapshot: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         with self._cv:
             task = self._tasks.get(task_id)
+            if task is None and snapshot and snapshot.get("id") == task_id and snapshot.get("status") in TERMINAL_STATUSES:
+                task = Task.from_snapshot(snapshot, storage_root=self.config_store.get().download_path())
             if task is None:
                 raise KeyError("任务不存在")
             if task.status not in TERMINAL_STATUSES:
@@ -959,15 +1014,20 @@ class TaskQueue:
                 else str(preferred_quality or "").strip()[:120]
             )
             root = task.storage_root or cfg.download_path()
-            cleanup = (root, task.key, task.id)
-
-            self._pause_requested.discard(task.id)
+            # Workers must not see this retry until cleanup and durable preparation
+            # succeed. Keep the terminal snapshot intact if either step fails.
             try:
-                self._pending.remove(task.id)
-            except ValueError:
-                pass
-            self._cancel_events[task.id] = threading.Event()
+                cleanup_work_dir(root, task.key, task.id)
+            except OSError as exc:
+                raise ValueError("旧临时产物清理失败，任务尚未重新排队") from exc
+            task = Task.from_snapshot(task.to_dict(), storage_root=root)
 
+            # An in-place retry may replace its own verified output, never a newer download.
+            task._retry_index_time = None
+            if not force and task.status == "success" and task.files:
+                entry = self.index.get(task.key)
+                if entry and entry.get("path") == task.output_path and entry.get("files") == task.files:
+                    task._retry_index_time = entry.get("finished_at")
             task.force = bool(force)
             task.min_height = effective_min
             task.preferred_quality = effective_preferred
@@ -1007,29 +1067,29 @@ class TaskQueue:
             task.finished_at = None
             task.last_heartbeat = time.time()
 
+            if before_publish is not None:
+                before_publish(task.to_dict())
             self._delete_log_safely_locked(task)
+            self._tasks[task.id] = task
+            self._pause_requested.discard(task.id)
+            self._cancel_events[task.id] = threading.Event()
             self._pending.append(task.id)
             self._mark_recent_locked(task.id)
-            self._notify_locked(task)
+            if before_publish is None:
+                self._notify_locked(task)
+            else:
+                self._bump_change_locked()
             self._cv.notify_all()
-            task_to_log = task
             positions = self._queue_positions_locked()
             result = task.to_dict(queue_position=positions.get(task.id))
-
-        self._flush_notifications()
-        if cleanup is not None:
-            try:
-                cleanup_work_dir(*cleanup)
-            except (OSError, ValueError):
-                pass
-        if task_to_log is not None:
             self._append_log(
-                task_to_log,
+                task,
                 "[任务] 原地重试：保留任务 ID、拥有者和创建时间，"
                 "清空旧执行结果后重新排队。\n"
                 f"[清晰度] 最低 {effective_min}；"
                 f"{'指定 ' + effective_preferred if effective_preferred else '自动最高'}。\n",
             )
+        self._flush_notifications()
         return result
 
     def pause(self, task_id: str) -> dict[str, Any]:
@@ -1071,16 +1131,25 @@ class TaskQueue:
             raise ValueError("任务已结束，无法取消")
         return self.get_task(task_id) or {}
 
-    def delete_task(self, task_id: str) -> bool:
-        with self._cv:
-            task = self._tasks.get(task_id)
-            if task is None:
-                raise KeyError("任务不存在")
-            if task.status not in TERMINAL_STATUSES:
-                raise ValueError("排队中或下载中的任务不能直接删除，请先取消")
-            self._drop_task_locked(task.id)
-            self._cv.notify_all()
-        self._flush_notifications()
+    def delete_task(
+        self, task_id: str, *, delete_persisted: Callable[[str], None] | None = None
+    ) -> bool:
+        with self._notification_lock:
+            self._flush_notifications()
+            with self._lock:
+                task = self._tasks.get(task_id)
+                if task is None and delete_persisted is None:
+                    raise KeyError("任务不存在")
+                if task and task.status not in TERMINAL_STATUSES:
+                    raise ValueError("排队中或下载中的任务不能直接删除，请先取消")
+            if delete_persisted:
+                delete_persisted(task_id)
+            with self._cv:
+                self._drop_task_locked(task_id, purge=delete_persisted is None)
+                if delete_persisted:
+                    self._bump_change_locked()
+                self._cv.notify_all()
+            self._flush_notifications()
         return True
 
     def clear_tasks(
@@ -1137,7 +1206,7 @@ class TaskQueue:
         except (OSError, ValueError):
             pass
 
-    def _drop_task_locked(self, task_id: str) -> None:
+    def _drop_task_locked(self, task_id: str, *, purge: bool = True) -> None:
         task = self._tasks.pop(task_id, None)
         self._cancel_events.pop(task_id, None)
         self._pause_requested.discard(task_id)
@@ -1145,7 +1214,7 @@ class TaskQueue:
             self._order.remove(task_id)
         except ValueError:
             pass
-        if task is not None:
+        if task is not None and purge:
             self._delete_log_safely_locked(task)
             self._notify_locked(None, task_id=task_id)
 
@@ -1176,28 +1245,65 @@ class TaskQueue:
             )
             if old is None:
                 break
-            self._drop_task_locked(old)
+            self._drop_task_locked(old, purge=False)
+
+    def _next_task_locked(self) -> Task | None:
+        now = time.monotonic()
+        for _ in range(len(self._pending)):
+            task_id = self._pending.popleft()
+            task = self._tasks.get(task_id)
+            if task is None or task.status != "queued":
+                continue
+            if task_id in self._deferred:
+                if self._deferred[task_id] > now:
+                    self._pending.append(task_id)
+                    continue
+                try:
+                    existing = self.index.get_valid(task.key)
+                except OSError:
+                    self._deferred[task_id] = now + 5
+                    self._pending.append(task_id)
+                    continue
+                except ValueError as exc:
+                    task.status = "failed"
+                    task.error = str(exc)
+                else:
+                    if existing and not (
+                        task._retry_index_time and existing.get("finished_at") == task._retry_index_time
+                    ):
+                        task.status = "skipped"
+                        task.output_path = str(existing.get("path") or "")
+                        task.files = list(existing.get("files") or [])
+                        task.progress_message = "已有有效文件，已跳过"
+                self._deferred.pop(task_id, None)
+            return task
+        return None
 
     def _loop(self) -> None:
         while True:
             with self._cv:
-                while not self._pending and not self._stop:
+                while not self._stop and (task := self._next_task_locked()) is None:
                     self._cv.wait(timeout=0.5)
                 if self._stop:
                     return
-                task_id = self._pending.popleft()
-                task = self._tasks.get(task_id)
-                if task is None or task.status != "queued":
-                    continue
-                task.status = "running"
-                task.phase = "resolving"
-                task.phase_label = PHASE_LABELS["resolving"]
-                task.progress_message = "正在启动 BBDown"
-                task.started_at = time.time()
-                task.last_heartbeat = task.started_at
+                if task.status == "queued":
+                    task.status = "running"
+                    task.phase = "resolving"
+                    task.phase_label = PHASE_LABELS["resolving"]
+                    task.progress_message = "正在启动 BBDown"
+                    task.started_at = time.time()
+                    task.last_heartbeat = task.started_at
+                else:
+                    task.phase = task.status
+                    task.phase_label = PHASE_LABELS[task.status]
+                    task.finished_at = time.time()
+                    self._trim_history_locked()
+                execute = task.status == "running"
                 self._notify_locked(task)
 
             self._flush_notifications()
+            if not execute:
+                continue
             self._append_log(task, "[任务] 开始执行。\n")
             semaphore = self.execution_semaphore
             if semaphore is None:
@@ -1374,14 +1480,14 @@ class TaskQueue:
                 task.progress_percent = None
             if error:
                 task.progress_message = error
+            final_line = f"[任务] {task.phase_label}"
+            if error:
+                final_line += f"：{error}"
+            self._append_log(task, f"\n{final_line}\n")
             self._mark_recent_locked(task.id)
             self._trim_history_locked()
             self._notify_locked(task)
         self._flush_notifications()
-        final_line = f"[任务] {task.phase_label}"
-        if error:
-            final_line += f"：{error}"
-        self._append_log(task, f"\n{final_line}\n")
 
     def _apply_metadata(self, task: Task, metadata: dict[str, Any]) -> None:
         with self._lock:
@@ -1462,12 +1568,12 @@ class TaskQueue:
     def _run_one(self, task: Task) -> None:
         cfg: AppConfig = self.config_store.get()
         storage_root = task.storage_root or cfg.download_path()
-        self.index.set_download_dir(storage_root)
         cancel_event = self._cancel_events.setdefault(task.id, threading.Event())
         work_dir = None
         promotion = None
         previous_entry: dict[str, Any] | None = None
         try:
+            self.index.set_download_dir(storage_root)
             if self.min_free_bytes:
                 free = shutil.disk_usage(storage_root).free
                 if free < self.min_free_bytes:
@@ -1595,11 +1701,32 @@ class TaskQueue:
 
             self._set_phase(task, "finalizing", message="正在校验媒体文件并提交索引")
             self._append_log(task, "\n[任务] BBDown 已退出，正在校验产物。\n")
-            previous_entry = self.index.get_valid(task.key) if task.force else None
-            output_path = final_relative_path(task.key, task.group_folder)
-            promotion = promote_work_dir(
-                storage_root, task.key, task.id, final_rel=output_path
-            )
+            try:
+                retry_files = None
+                if self.namespace_by_owner:
+                    output_path = export_relative_path(task.id)
+                else:
+                    output_path = final_relative_path(task.key, task.group_folder)
+                    if task.force:
+                        previous_entry = self.index.get_valid(task.key)
+                    else:
+                        entry = self.index.get(task.key)
+                        if entry and entry.get("path") != output_path:
+                            if self.index.get_valid(task.key):
+                                raise FileExistsError("已有媒体文件，已保留原作品")
+                        elif entry and task._retry_index_time and entry.get("finished_at") == task._retry_index_time:
+                            retry_files = entry.get("files")
+                promotion = promote_work_dir(
+                    storage_root, task.key, task.id, final_rel=output_path,
+                    replace_existing=task.force or self.namespace_by_owner,
+                    retry_files=retry_files,
+                )
+            except FileExistsError as exc:
+                if task.force or self.namespace_by_owner or exc.errno is not None:
+                    raise
+                cleanup_work_dir(storage_root, task.key, task.id)
+                self._finish(task, "skipped", error=str(exc))
+                return
             files = promotion.files
             title = task.title or infer_title(files, task.bvid or task.key)
             self.index.put(

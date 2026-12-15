@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -13,6 +14,7 @@ from tools.bilibili_live.contracts import (
     LiveBlockedError,
     LiveFailedError,
     LiveInconclusiveError,
+    _reject_existing_reparse_ancestors,
     is_reparse,
 )
 from tools.bilibili_live.discovery import DiscoveryResult
@@ -36,7 +38,16 @@ def _check_deadline(deadline: float) -> None:
 
 
 def _browser_environment(run_root: Path) -> dict[str, str]:
-    return isolated_process_environment(run_root)
+    environment = isolated_process_environment(run_root)
+    if os.name == "nt":
+        # WinINet 在全新用户目录内会创建 Content.IE5 junction。提前提供普通
+        # 缓存目录，避免浏览器破坏真链运行目录禁止重解析点的既有边界。
+        cache = Path(environment["USERPROFILE"]) / "AppData/Local/Microsoft/Windows/INetCache/Content.IE5"
+        _reject_existing_reparse_ancestors(cache, "浏览器兼容缓存目录")
+        if cache.exists() and not cache.is_dir():
+            raise LiveInconclusiveError("浏览器兼容缓存目录类型无效")
+        cache.mkdir(parents=True, exist_ok=True)
+    return environment
 
 
 def _select_creator_name_page(page: Any, page_number: int, creator_uid: str) -> None:
@@ -67,7 +78,7 @@ def _select_submission_page(page: Any, page_number: int, bvid: str | None = None
     else:
         page.wait_for_function(
             "expected => document.querySelector('[data-submission-summary]')?.textContent?.includes(`第 ${expected} /`)",
-            page_number,
+            arg=page_number,
             timeout=30_000,
         )
 

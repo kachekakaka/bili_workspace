@@ -1,0 +1,83 @@
+{
+  "kind": "creator-search",
+  "schema_version": 1,
+  "variants": [
+    {
+      "code": 0,
+      "data": {
+        "egg_hit": 1,
+        "exp_list": {
+          "100010": false,
+          "5510": false,
+          "6607": false,
+          "9902": false,
+          "9923": false,
+          "9931": false,
+          "9946": false,
+          "9961": false
+        },
+        "in_black_key": 1,
+        "in_white_key": 1,
+        "numPages": 1,
+        "numResults": 1,
+        "page": 1,
+        "pagesize": 1,
+        "result": [
+          {
+            "face_nft": 1,
+            "face_nft_type": 1,
+            "fans": 1,
+            "gender": 1,
+            "hit_columns": [
+              "text"
+            ],
+            "is_live": 1,
+            "is_senior_member": 1,
+            "is_upuser": 1,
+            "level": 1,
+            "mid": 10001,
+            "official_verify": {
+              "desc": "",
+              "type": 1
+            },
+            "res": [
+              {
+                "aid": 1,
+                "arcurl": "text",
+                "bvid": "BV1TEST00001",
+                "coin": 1,
+                "desc": "text",
+                "dm": 1,
+                "duration": "01:00",
+                "enable_vt": 1,
+                "fav": 1,
+                "is_charge_video": 1,
+                "is_pay": 1,
+                "is_union_video": 1,
+                "pic": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+                "play": "text",
+                "pubdate": 1700000000,
+                "title": "text",
+                "vt": 1,
+                "vt_display": ""
+              }
+            ],
+            "room_id": 1,
+            "type": "text",
+            "uname": "text",
+            "upic": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+            "usign": "text",
+            "verify_info": "",
+            "videos": 1
+          }
+        ],
+        "rqt_type": "text",
+        "seid": "text",
+        "show_column": 1,
+        "suggest_keyword": ""
+      },
+      "message": "text",
+      "ttl": 1
+    }
+  ]
+}

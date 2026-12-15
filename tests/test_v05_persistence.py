@@ -1,7 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import sqlite3
+import time
+
+from starlette.requests import Request
+
 from app.index_store import IndexStore
 from app.state import AppState
+from app.task_routes import events
 from tests.conftest import StaticCookieChecker, artifact_runner
 
 
@@ -90,6 +98,65 @@ def test_task_snapshots_survive_restart_and_running_becomes_interrupted(
         assert "服务重启" in restored["error"]
     finally:
         second.stop()
+
+
+def test_repair_failed_terminal_writes_publishes_one_event_without_replaying_tasks(client, monkeypatch):
+    state = client.state_ref
+    store = state.task_store
+    owner = store.default_owner_user_id()
+    queued = [
+        {"id": key, "owner_user_id": owner, "key": key, "status": "queued"}
+        for key in ("repair-a", "repair-b", "repair-c")
+    ]
+    store.register_task_batch("device", queued)
+    finished_at = time.time() - 30
+    with monkeypatch.context() as patch:
+        def fail_update(*_args):
+            raise sqlite3.OperationalError("busy")
+
+        patch.setattr(store, "_update_export_from_task", fail_update)
+        for task in queued:
+            store.persist_change("device", task["id"], {
+                **task, "status": "failed", "finished_at": finished_at,
+            })
+    assert store.task_status_summary(owner)["queued"] == 3
+    store.prepare_retry("device", queued[-1]["id"], queued[-1])
+    count = state.export_queue.change_count()
+
+    async def observe_repair():
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request = Request({
+            "type": "http", "method": "GET", "path": "/api/events", "app": client.app,
+            "state": {"auth_context": {"user_id": owner, "role": "admin"}},
+        }, receive=receive)
+        streams = [
+            (await events(request, owner_user_id=owner, view=view)).body_iterator
+            for view in ("full", "summary")
+        ]
+
+        async def read(stream):
+            frame = await anext(stream)
+            return json.loads(frame.split("data: ", 1)[1])
+
+        for stream in streams:
+            assert (await read(stream))["summary"]["queued"] == 3
+        store.retry_writes()
+        full, summary = await asyncio.wait_for(asyncio.gather(*(read(s) for s in streams)), 5)
+        assert full["summary"]["failed"] == summary["summary"]["failed"] == 2
+        assert {t["id"] for t in full["tasks"] if t["status"] == "queued"} == {"repair-c"}
+        for stream in streams:
+            await stream.aclose()
+
+    asyncio.run(observe_repair())
+    assert store.task_status_summary(owner)["failed"] == 2
+    assert store.export_record("repair-a")["state"] == "failed"
+    assert store.export_record("repair-a")["expires_at"] == finished_at + state.runtime.export_ttl_sec
+    assert store.task_record("repair-c")["status"] == "queued"
+    assert state.export_queue.change_count() == count + 1
+    store.retry_writes()
+    assert state.export_queue.change_count() == count + 1
 
 
 def test_index_sync_short_circuits_when_unchanged(tmp_env, external_runtime_environment):

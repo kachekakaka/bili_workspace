@@ -103,7 +103,15 @@ class LiveApi:
         payload = self.get("/api/status", params={"refresh_login": "true"})
         data = payload.get("data")
         if not isinstance(data, dict) or data.get("logged_in") is not True:
-            raise LiveBlockedError("复制的 Bilibili 登录已经失效或无法确认")
+            state = str(data.get("login_state") or "") if isinstance(data, dict) else ""
+            reason = {
+                "missing": "隔离登录文件缺失",
+                "malformed": "隔离登录文件缺少必要会话字段",
+                "invalid": "在线校验确认登录已失效",
+                "unknown": "登录文件存在，但在线校验失败",
+            }.get(state, "状态接口未确认登录")
+            # 仅记录固定分类，不把原始响应、远端错误或凭据写入诊断。
+            raise LiveBlockedError(f"复制的 Bilibili 登录无法确认：{reason}")
 
     def resolve_creator(self, uid: str) -> dict[str, Any]:
         payload = self.get(

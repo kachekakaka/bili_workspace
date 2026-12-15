@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 pytest.importorskip("playwright.sync_api")
-from playwright.sync_api import Browser, Route, sync_playwright  # noqa: E402
+from playwright.sync_api import Browser, Route, expect, sync_playwright  # noqa: E402
 
 from tests.test_playwright_layout import envelope, mock_api, static_site
 
@@ -53,6 +53,145 @@ def library_item() -> dict:
         "primary_file_id": "file-1",
         "tags": [],
     }
+
+
+def test_compatible_copy_can_retry_and_play_without_duplicate_submission(library_browser):
+    item = library_item()
+    requests = []
+    complete = False
+    original = {"id": "file-1", "filename": "original.mkv", "kind": "media", "size": 10, "is_primary": True}
+    compatible = {"id": "compatible-1", "filename": "browser.mp4", "kind": "compatible", "size": 8}
+
+    def route_api(route):
+        nonlocal complete
+        path = urlparse(route.request.url).path
+        if path == "/api/enhancements/library":
+            payload = envelope({"items": [item], "page": 1, "pages": 1, "total": 1})
+        elif path == "/api/library/media-1":
+            payload = envelope({**item, "files": [original, compatible] if complete else [original]})
+        elif path == "/api/library/media-1/compatible":
+            requests.append(route.request.post_data_json)
+            payload = envelope({"id": "job-1", "status": "failed", "error": "synthetic conversion failure"} if len(requests) == 1 else {"id": "job-2", "status": "queued"})
+        elif path == "/api/transcodes/job-2":
+            complete = True
+            payload = envelope({"id": "job-2", "status": "success", "output_file_id": "compatible-1"})
+        elif path.startswith("/api/media/"):
+            route.fulfill(status=204, body="")
+            return
+        else:
+            mock_api(route)
+            return
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    with static_site() as base_url:
+        page = library_browser.new_page()
+        try:
+            page.route("**/api/**", route_api)
+            page.goto(f"{base_url}/#/library", wait_until="domcontentloaded")
+            page.locator('[data-library-open="media-1"]').first.click()
+            button = page.locator("#enhGenerateCompatible")
+            button.click()
+            expect(page.locator("#enhCompatibleStatus")).to_contain_text("synthetic conversion failure")
+            expect(button).to_be_enabled()
+            button.evaluate("node => { node.click(); node.click(); }")
+            expect(button).to_be_disabled()
+            expect(page.locator('[data-enh-play-file="compatible-1"]')).to_be_visible()
+            assert requests == [{"file_id": "file-1"}, {"file_id": "file-1"}]
+            page.locator('[data-enh-play-file="compatible-1"]').click()
+            expect(page.locator("#enhMediaPlayer")).to_have_attribute("src", "/api/media/compatible-1/stream")
+            expect(page.locator('[data-enh-play-file="file-1"]')).to_be_visible()
+            expect(button).to_be_disabled()
+        finally:
+            page.close()
+
+
+def test_library_cross_page_selection_enforces_limit_before_batch_submission(library_browser):
+    submissions = []
+
+    def route_api(route):
+        parsed = urlparse(route.request.url)
+        if parsed.path == "/api/enhancements/library":
+            number = int(parse_qs(parsed.query).get("page", ["1"])[0])
+            items = [{**library_item(), "id": f"media-{n}", "source_key": f"source-{n}"} for n in range((number - 1) * 36, number * 36)]
+            payload = envelope({"items": items, "page": number, "pages": 3, "total": 108})
+        elif parsed.path == "/api/enhancements/library/items":
+            submissions.append(route.request.post_data_json["media_ids"])
+            payload = envelope([])
+        else:
+            mock_api(route)
+            return
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    with static_site() as base_url:
+        page = library_browser.new_page()
+        try:
+            page.route("**/api/**", route_api)
+            page.goto(f"{base_url}/#/library", wait_until="domcontentloaded")
+            for number in (1, 2):
+                if number > 1:
+                    page.locator(f'[data-library-page="{number}"]').first.click()
+                expect(page.locator(f'[data-library-select="media-{(number - 1) * 36}"]')).to_be_visible()
+                page.locator("#enhLibrarySelectVisible").click()
+            page.locator('[data-library-page="3"]').first.click()
+            expect(page.locator('[data-library-select="media-72"]')).to_be_visible()
+            page.locator("#enhLibrarySelectVisible").click()
+            expect(page.locator("#enhLibrarySummary")).to_contain_text("已选择 72 / 100")
+            for number in range(72, 100):
+                page.locator(f'[data-library-select="media-{number}"]').check()
+            page.locator('[data-library-select="media-100"]').click()
+            expect(page.locator('[data-library-select="media-100"]')).not_to_be_checked()
+            page.locator("#enhLibraryDownload").click()
+            expect(page.locator("#enhLibrarySummary")).to_contain_text("已选择 100 / 100")
+            assert len(submissions) == 1 and len(submissions[0]) == 100
+        finally:
+            page.close()
+
+
+def test_closing_player_stops_transcode_polling_and_preserves_new_dialog(library_browser):
+    poll_count = 0
+    items = [library_item(), {**library_item(), "id": "media-2", "title": "第二个作品"}]
+
+    def route_api(route):
+        nonlocal poll_count
+        path = urlparse(route.request.url).path
+        if path == "/api/enhancements/library":
+            payload = envelope({"items": items, "page": 1, "pages": 1, "total": 2})
+        elif path in {"/api/library/media-1", "/api/library/media-2"}:
+            item = items[0] if path.endswith("media-1") else items[1]
+            payload = envelope({**item, "files": [{"id": "file-1", "filename": "original.mkv", "kind": "media", "size": 10, "is_primary": True}]})
+        elif path == "/api/library/media-1/compatible":
+            payload = envelope({"id": "job-1", "status": "queued"})
+        elif path == "/api/transcodes/job-1":
+            poll_count += 1
+            payload = envelope({"id": "job-1", "status": "running", "progress_message": "测试任务运行中"})
+        elif path.startswith("/api/media/"):
+            route.fulfill(status=204, body="")
+            return
+        else:
+            mock_api(route)
+            return
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    with static_site() as base_url:
+        page = library_browser.new_page()
+        try:
+            page.clock.install()
+            page.route("**/api/**", route_api)
+            page.goto(f"{base_url}/#/library", wait_until="domcontentloaded")
+            page.locator('[data-library-open="media-1"]').first.click()
+            page.locator("#enhGenerateCompatible").click()
+            expect(page.locator("#enhCompatibleStatus")).to_contain_text("等待生成")
+            page.clock.fast_forward(2000)
+            expect(page.locator("#enhCompatibleStatus")).to_have_text("测试任务运行中")
+            page.locator('.modal .close-button').click()
+            page.locator('[data-library-open="media-2"]').first.click()
+            expect(page.locator('.modal-head h2')).to_have_text("第二个作品")
+            page.clock.fast_forward(10000)
+            assert poll_count == 1
+            expect(page.locator("#enhGenerateCompatible")).to_be_enabled()
+            expect(page.locator("#enhCompatibleStatus")).not_to_contain_text("测试任务运行中")
+        finally:
+            page.close()
 
 
 def test_dashboard_card_opens_exact_library_item_outside_current_page(

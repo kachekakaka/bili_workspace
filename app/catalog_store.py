@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import uuid
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -63,9 +64,50 @@ class CatalogStore:
         self.mutation_lock = threading.RLock()
         self._transcode_lock = threading.Semaphore(1)
         self._last_index_token: tuple[str, int, int, int] | None = None
+        self._pending_sync: dict[str, None] = {}
         self._ensure_default_group()
         self._recover_transcodes()
+        self.index.set_recovery(self._recover_index)
         self.sync_index(force=True)
+
+    def _recover_index(self, backup: dict[str, Any]) -> dict[str, Any]:
+        """Only used when the primary is missing or corrupt, never on normal reads."""
+        entries = dict(backup)
+        for row in self.database.all("SELECT source_key,deleted_at FROM deleted_media"):
+            key = row["source_key"]
+            old = entries.get(key, {})
+            finished = old.get("finished_at")
+            if not isinstance(finished, (int, float)) or finished <= row["deleted_at"]:
+                entries.pop(key, None)
+        files: dict[str, list[dict[str, Any]]] = {}
+        for row in self.database.all(
+            "SELECT media_id,relative_path,size FROM media_files WHERE kind='media' AND storage='media'"
+        ):
+            files.setdefault(row["media_id"], []).append(
+                {"path": row["relative_path"], "size": row["size"]}
+            )
+        for row in self.database.all(
+            "SELECT m.*,g.display_name,g.folder_key FROM media m LEFT JOIN groups g ON g.id=m.group_id"
+        ):
+            key = row["source_key"]
+            entry = dict(entries.get(key, {}))
+            entry.update({name: row[name] for name in (
+                "title", "bvid", "cover", "author", "pubdate", "group_id", "min_height",
+                "preferred_quality", "selected_quality", "selected_resolution", "selected_codec",
+                "selected_fps", "selected_height",
+            )})
+            entry.update(
+                path=row["output_path"], files=files.get(row["id"], []),
+                url=row["source_url"], duration=row["duration_text"],
+                finished_at=row["downloaded_at"], group=row["display_name"],
+                group_folder=row["folder_key"],
+            )
+            entries[key] = entry
+        return entries
+
+    def retry_sync(self) -> None:
+        if self._pending_sync or self.index.unavailable:
+            self.sync_index()
 
     def storage_status(self) -> dict[str, Any]:
         result: dict[str, Any] = {"minimum_free_bytes": self.runtime.min_free_bytes}
@@ -225,7 +267,7 @@ class CatalogStore:
                 "UPDATE groups SET display_name=?,updated_at=? WHERE id=?",
                 (normalized.display, time.time(), group_id),
             )
-            self._last_index_token = self.index.change_token()
+            self._last_index_token = None
             return self.get_group(group_id) or {}
 
     def merge_group(self, source_id: str, target_id: str) -> dict[str, Any]:
@@ -254,7 +296,7 @@ class CatalogStore:
                     (target_id, time.time(), source_id),
                 )
                 connection.execute("DELETE FROM groups WHERE id=?", (source_id,))
-            self._last_index_token = self.index.change_token()
+            self._last_index_token = None
             return self.get_group(target_id) or {}
 
     def delete_group(self, group_id: str) -> None:
@@ -280,7 +322,8 @@ class CatalogStore:
             token, entry_count, entries = self.index.snapshot_if_changed(
                 None if force else self._last_index_token
             )
-            if entries is None:
+            partial = entries is None
+            if self.index.unavailable or (partial and not self._pending_sync):
                 return {
                     "imported": 0,
                     "unchanged": entry_count,
@@ -288,17 +331,48 @@ class CatalogStore:
                     "removed": 0,
                 }
 
+            if partial:
+                keys = list(islice(self._pending_sync, 16))
+                entries = {}
+                for key in keys:
+                    entry = self.index.get(key)
+                    if entry is not None:
+                        entries[key] = entry
+                    else:
+                        self._pending_sync.pop(key, None)
             imported = unchanged = skipped = 0
             indexed_keys = set(entries)
+            if not partial:
+                for key in self._pending_sync.keys() - indexed_keys:
+                    self._pending_sync.pop(key)
             patches: dict[str, dict[str, Any]] = {}
+            query = "SELECT source_key,index_fingerprint,group_id FROM media"
+            if partial:
+                query += " WHERE source_key IN (" + ",".join("?" for _ in entries) + ")"
+            current_media = {
+                str(row["source_key"]): row
+                for row in self.database.all(query, tuple(entries) if partial else ())
+            }
+            groups = self.database.all("SELECT * FROM groups")
+            groups_by_id = {str(row["id"]): row for row in groups}
+            groups_by_folder = {str(row["folder_key"]): row for row in groups}
+            groups_by_name = {str(row["display_name"]): row for row in groups}
             for key, original_entry in entries.items():
+                retrying = key in self._pending_sync
+                self._pending_sync.pop(key, None)
                 try:
-                    valid_entry = self.index.get_valid(key)
-                    if not valid_entry:
-                        skipped += 1
-                        continue
                     entry = dict(original_entry)
-                    group = self._resolve_entry_group(entry)
+                    group = groups_by_id.get(str(entry.get("group_id") or ""))
+                    if group is None:
+                        group = groups_by_folder.get(str(entry.get("group_folder") or ""))
+                    if group is None:
+                        group_name = str(entry.get("group") or DEFAULT_GROUP)
+                        group = groups_by_name.get(group_name)
+                        if group is None:
+                            group = self._resolve_entry_group(entry)
+                            groups_by_id[str(group["id"])] = group
+                            groups_by_folder[str(group["folder_key"])] = group
+                            groups_by_name[group_name] = group
                     if (
                         str(entry.get("group_id") or "") != str(group["id"])
                         or str(entry.get("group") or "") != str(group["display_name"])
@@ -309,6 +383,21 @@ class CatalogStore:
                             "group_id": group["id"],
                             "group": group["display_name"],
                         }
+
+                    fingerprint = _entry_fingerprint(entry)
+                    current = current_media.get(key)
+                    same_metadata = bool(
+                        current
+                        and str(current.get("index_fingerprint") or "") == fingerprint
+                        and str(current.get("group_id") or "") == str(group["id"])
+                    )
+                    if same_metadata and not force and not retrying:
+                        unchanged += 1
+                        continue
+                    if not self.index.get_valid(key):
+                        self._pending_sync[key] = None
+                        skipped += 1
+                        continue
 
                     media_id = _media_id(key)
                     files = [
@@ -324,20 +413,17 @@ class CatalogStore:
                         path = resolve_under(self.runtime.media_dir, relative_path)
                         if path.is_file() and not path.is_symlink() and path.stat().st_size > 0:
                             actual_files.append((item, path))
+                    incomplete = len(actual_files) < len(files)
+                    if incomplete:
+                        self._pending_sync[key] = None
                     if not actual_files:
                         skipped += 1
                         continue
 
-                    fingerprint = _entry_fingerprint(entry)
-                    current = self.database.one(
-                        "SELECT index_fingerprint,group_id FROM media WHERE source_key=?",
-                        (key,),
-                    )
-                    if (
-                        current
-                        and str(current.get("index_fingerprint") or "") == fingerprint
-                        and str(current.get("group_id") or "") == str(group["id"])
-                    ):
+                    if same_metadata and not retrying:
+                        unchanged += 1
+                        continue
+                    if partial and incomplete and current and not current["index_fingerprint"]:
                         unchanged += 1
                         continue
 
@@ -404,19 +490,28 @@ class CatalogStore:
                                 total,
                                 float(entry.get("finished_at") or now),
                                 now,
-                                fingerprint,
+                                "" if incomplete else fingerprint,
                             ),
                         )
-                        connection.execute(
-                            "DELETE FROM media_files WHERE media_id=? AND kind='media'",
+                        retained_ids = {
+                            _file_id("media", str(item["path"]).replace("\\", "/"))
+                            for item in files if item.get("path")
+                        }
+                        old_files = connection.execute(
+                            "SELECT id FROM media_files WHERE media_id=? AND kind='media'",
                             (media_id,),
-                        )
+                        ).fetchall()
+                        for old in old_files:
+                            if str(old[0]) not in retained_ids:
+                                connection.execute("DELETE FROM media_files WHERE id=?", (old[0],))
                         for _item, path in actual_files:
                             relative_path = relative_posix(self.runtime.media_dir, path)
                             connection.execute(
-                                "INSERT OR REPLACE INTO media_files(id,media_id,storage,relative_path,"
+                                "INSERT INTO media_files(id,media_id,storage,relative_path,"
                                 "filename,size,mime_type,kind,is_primary,created_at) "
-                                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                                "filename=excluded.filename,size=excluded.size,"
+                                "mime_type=excluded.mime_type,is_primary=excluded.is_primary",
                                 (
                                     _file_id("media", relative_path),
                                     media_id,
@@ -431,21 +526,28 @@ class CatalogStore:
                                     now,
                                 ),
                             )
+                        connection.execute(
+                            "DELETE FROM deleted_media WHERE source_key=? AND deleted_at<?",
+                            (key, float(entry.get("finished_at") or 0)),
+                        )
                     imported += 1
-                except (OSError, ValueError, UnsafePathError, UnsafeIndexPathError):
+                except OSError:
+                    self._pending_sync[key] = None
+                    skipped += 1
+                except (ValueError, UnsafePathError, UnsafeIndexPathError):
                     skipped += 1
 
-            existing_keys = {
-                str(row["source_key"])
-                for row in self.database.all("SELECT source_key FROM media")
-            }
-            stale = existing_keys - indexed_keys
+            existing_keys = set(current_media)
+            stale = set() if partial else existing_keys - indexed_keys
             if stale:
                 with self.database.transaction() as connection:
                     for key in stale:
                         connection.execute("DELETE FROM media WHERE source_key=?", (key,))
             if patches:
-                self.index.patch_entries(patches)
+                try:
+                    self.index.patch_entries(patches)
+                except OSError:
+                    self._pending_sync.update(dict.fromkeys(patches))
             self._last_index_token = token
             return {
                 "imported": imported,
@@ -727,7 +829,7 @@ class CatalogStore:
                 "UPDATE media SET group_id=?,updated_at=? WHERE id=?",
                 (group_id, time.time(), media_id),
             )
-            self._last_index_token = self.index.change_token()
+            self._last_index_token = None
             return self.media_detail(media_id, "local") or {}
 
     def delete_media_record(self, media_id: str) -> None:
@@ -736,7 +838,7 @@ class CatalogStore:
             raise KeyError("作品不存在")
 
     def acknowledge_index_change(self) -> None:
-        self._last_index_token = self.index.change_token()
+        self._last_index_token = None
 
     def reconcile_media_files(self, media_id: str) -> dict[str, int]:
         """Make persisted file rows reflect what still exists after a failed file step."""

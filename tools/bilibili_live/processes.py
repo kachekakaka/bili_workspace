@@ -84,7 +84,7 @@ def source_environment(
     environment.update(
         {
             "BILI_DISABLE_LEGACY_MIGRATION": "1",
-            "BILI_APP_MODE": "local",
+            "BILI_APP_MODE": "server",
             "BILI_HOST": "127.0.0.1",
             "BILI_PORT": str(port),
             "BILI_TRUSTED_HOSTS": "127.0.0.1,localhost",
@@ -299,9 +299,21 @@ def source_product_process(
 ) -> OwnedProductProcess:
     port = reserve_loopback_port()
     run = Path(run_root)
+    environment = source_environment(
+        workspace_root=workspace_root,
+        run_root=run,
+        port=port,
+        tools_dir=tools_dir,
+    )
+    executable = sys.executable
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # Windows venv 重定向器会额外启动 Python。直接调用底层解释器并保留
+        # 虚拟环境，使就绪／结果文件中的 PID 始终对应受控进程。
+        executable = sys._base_executable
+        environment["__PYVENV_LAUNCHER__"] = sys.executable
     return OwnedProductProcess(
         command=[
-            sys.executable,
+            executable,
             "-B",
             "-X",
             "utf8",
@@ -315,12 +327,7 @@ def source_product_process(
             str(port),
         ],
         cwd=workspace_root,
-        environment=source_environment(
-            workspace_root=workspace_root,
-            run_root=run,
-            port=port,
-            tools_dir=tools_dir,
-        ),
+        environment=environment,
         log_path=run / "results" / "source-process.log",
         ready_path=run / "results" / "source-live-ready.json",
         result_path=run / "results" / "source-live-result.json",

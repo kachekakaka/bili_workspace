@@ -250,21 +250,33 @@ def create_download(request: Request, body: OwnershipDownloadRequest):
                         f"（任务 {record.get('task_id', '')}）",
                         409,
                     )
-            tasks = state.export_queue.enqueue(
-                targets,
-                force=True,
-                metadata=metadata,
-                group="设备导出",
-                group_folder="device",
-                min_height=effective_min_height,
-                owner_user_id=owner_user_id,
-                owner_active_limit=(
-                    NORMAL_USER_ACTIVE_TASK_LIMIT if normal_user else None
-                ),
-            )
-            for task in tasks:
-                if task.get("status") in {"queued", "running"}:
-                    state.task_store.register_export_task(task)
+            registered: list[str] = []
+
+            def persist_device(items):
+                registered.extend(state.task_store.register_task_batch("device", items))
+
+            try:
+                tasks = state.export_queue.enqueue(
+                    targets,
+                    force=True,
+                    metadata=metadata,
+                    group="设备导出",
+                    group_folder="device",
+                    min_height=effective_min_height,
+                    owner_user_id=owner_user_id,
+                    owner_active_limit=(
+                        NORMAL_USER_ACTIVE_TASK_LIMIT if normal_user else None
+                    ),
+                    before_publish=persist_device,
+                )
+            except (QueueFullError, ValueError):
+                if registered:
+                    state.task_store.rollback_registered_batch(registered)
+                raise
+            except Exception:
+                if registered:
+                    state.task_store.rollback_registered_batch(registered)
+                return err("设备下载任务暂时无法创建，请稍后重试", 500)
             tasks = [_decorate_task(state, task, "device") for task in tasks]
         else:
             group = state.catalog_store.resolve_group(group_id, group_name)
@@ -569,24 +581,23 @@ def _apply_task_action(
         if not _is_admin(auth):
             retry_min_height = state.config_store.get().default_min_height
             retry_preferred_quality = ""
+        def persist_retry(payload):
+            state.task_store.prepare_retry(record["destination"], task_id, payload)
+
         task = queue.retry(
             task_id,
             force=True if record["destination"] == "device" else body.force,
             min_height=retry_min_height,
             preferred_quality=retry_preferred_quality,
+            before_publish=persist_retry,
+            snapshot=record,
         )
-        if record["destination"] == "device":
-            task["owner_user_id"] = str(record["owner_user_id"])
-            state.task_store.register_export_task(task)
     elif action == "cancel":
         task = queue.cancel_task(task_id)
     elif action == "pause":
         task = queue.pause(task_id)
     elif action == "delete":
-        if record["destination"] == "device":
-            state.task_store.discard_export(task_id)
-        queue.delete_task(task_id)
-        state.task_store.delete_task_snapshot(task_id)
+        queue.delete_task(task_id, delete_persisted=state.task_store.delete_terminal_task)
         result = {
             "id": task_id,
             "task_id": task_id,
@@ -776,7 +787,9 @@ def download_export(request: Request, task_id: str):
         filename=str(export["filename"]),
         attachment=True,
         allow_range=False,
-        on_complete=lambda: state.task_store.complete_export(task_id),
+        on_complete=lambda: state.task_store.complete_export(
+            task_id, expected_created_at=float(export["created_at"])
+        ),
     )
 
 

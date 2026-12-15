@@ -24,7 +24,9 @@ from app.database import Database
 from app.main import create_app
 from app.runtime import RuntimeSettings
 from app.state import AppState
+from app.task_logs import append_task_log, task_log_path
 from app.task_routes import events
+from app.task_store import TaskStore
 from tests.conftest import StaticCookieChecker, artifact_runner, wait_terminal
 
 
@@ -104,6 +106,95 @@ def _as(client: TestClient, token_and_session: tuple[str, dict]) -> None:
         "__Host-bili_session", token, domain="bili.example.test", path="/"
     )
     client.headers.update({"X-CSRF-Token": str(session["csrf_token"])})
+
+
+def test_two_restarts_keep_progress_new_export_and_active_tasks(tmp_path, monkeypatch):
+    state, client, admin, user, _other = _setup_state(tmp_path, monkeypatch)
+    owner = user[1]["user_id"]
+    admin_id = admin["user"]["id"]
+    key = "BV1RESTART01"
+    try:
+        _as(client, user)
+        def ready():
+            created = client.post("/api/download", json={"bvids": [key]}).json()["data"][0]
+            task = wait_terminal(state.export_queue, created["id"])
+            state.export_queue._flush_notifications()
+            return task, state.task_store.prepare_export(task["id"])
+
+        first, _old = ready()
+        assert client.get(f"/api/exports/{first['id']}/download").content == b"video"
+        history = state.task_store.device_download_history_for_sources(owner, [key])
+        assert key in history
+        second, current = ready()
+        assert first["output_path"] != second["output_path"]
+        state.database.execute("UPDATE task_records SET finished_at=1 WHERE id=?", (first["id"],))
+
+        for name in ("older", "latest"):
+            path = state.runtime.media_dir / name / "sample.mp4"
+            path.parent.mkdir()
+            path.write_bytes(b"original")
+            state.index.put(name, path=name, files=[{"path": f"{name}/sample.mp4"}])
+            state.catalog_store.sync_index()
+        file = state.database.one("SELECT * FROM media_files WHERE relative_path='latest/sample.mp4'")
+        state.catalog_store.save_progress(admin_id, file["media_id"], file["id"], 29, 120)
+        state.index.path.with_suffix(".json.bak").write_text(
+            json.dumps({"older": state.index.get("older")}), encoding="utf-8"
+        )
+        state.index.path.write_text("{bad", encoding="utf-8")
+        for number, status in enumerate(("success", "success", "running", "queued")):
+            task_id = f"activity-{number}"
+            state.task_store.save_task_snapshot("library", task_id, {
+                "id": task_id, "owner_user_id": admin_id, "key": task_id, "status": status,
+                "url": "https://www.bilibili.com/video/BV1234567890", "created_at": 100 + number,
+            }, prune=False)
+        monkeypatch.setattr("app.task_store._MAX_LOADED_TASKS", 1)
+        client.close()
+        state.stop()
+        latest = state.runtime.media_dir / file["relative_path"]
+        offline = latest.with_suffix(".offline")
+        latest.rename(offline)
+        state = AppState.create(runner=artifact_runner(), cookie_checker=StaticCookieChecker())
+        assert state.task_store.task_record(first["id"]) is None
+        assert state.task_store.task_record("activity-2")["status"] == "failed"
+        assert wait_terminal(state.queue, "activity-3")["status"] == "success"
+        state.queue._flush_notifications()
+        offline.rename(latest)
+        state.catalog_store.retry_sync()
+        assert state.index.get_valid("latest")
+        finished = state.task_store.task_record("activity-3")["finished_at"]
+        state.index.patch_entry("older", {"title": "changed while recovering"})
+        state.stop()
+
+        # The second start has only terminal tasks in both queues.
+        writes, cleanups = [], []
+        save = TaskStore.save_task_snapshot
+        cleanup = TaskStore.cleanup_task_history
+
+        def counted_save(store, destination, task_id, *args, **kwargs):
+            writes.append(task_id)
+            return save(store, destination, task_id, *args, **kwargs)
+
+        def counted_cleanup(store, **kwargs):
+            cleanups.append(kwargs)
+            return cleanup(store, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TaskStore, "save_task_snapshot", counted_save)
+            patch.setattr(TaskStore, "cleanup_task_history", counted_cleanup)
+            state = AppState.create(runner=artifact_runner(), cookie_checker=StaticCookieChecker())
+        assert not writes and len(cleanups) == 1
+        client = TestClient(create_app(state), base_url="https://bili.example.test")
+        _as(client, user)
+        assert state.index.get_valid("latest")
+        assert state.database.one("SELECT position_sec FROM watch_progress WHERE file_id=?", (file["id"],))["position_sec"] == 29
+        assert state.task_store.task_record("activity-3")["finished_at"] == finished
+        assert state.task_store.device_download_history_for_sources(owner, [key]) == history
+        assert state.task_store.export_record(second["id"])["expires_at"] == current["expires_at"]
+        assert state.export_index.get_valid(second["_queue_key"])["path"] == second["output_path"]
+        assert client.get(f"/api/exports/{second['id']}/download").content == b"video"
+    finally:
+        client.close()
+        state.stop()
 
 
 def test_normal_users_are_isolated_and_can_export_same_bv(
@@ -521,15 +612,19 @@ def test_discovered_selection_publish_failure_rolls_back_database_and_memory(
     try:
         _as(client, user_a)
 
-        def fail_notification(_task, *, task_id=""):
-            del task_id
+        published = []
+
+        def fail_notification():
+            published.append(state.export_queue.active_count_for_owner(user_a[1]["user_id"]))
             raise RuntimeError("synthetic publish failure")
 
-        monkeypatch.setattr(state.export_queue, "_notify_locked", fail_notification)
+        # A durable batch publishes one signal, without re-saving individual tasks.
+        monkeypatch.setattr(state.export_queue, "_bump_change_locked", fail_notification)
         response = client.post(
             "/api/download/selection",
             json={"bvids": ["BV1PUBFAIL01", "BV1PUBFAIL02"]},
         )
+        assert published == [2]
         assert response.status_code == 500
         assert response.json()["code"] == "batch_create_failed"
         assert state.export_queue.key_statuses(
@@ -839,6 +934,34 @@ def test_creator_discovery_role_boundary_and_normal_user_response_shape(
     finally:
         client.close()
         state.stop()
+
+
+@pytest.mark.parametrize("destination", ["library", "device"])
+def test_prune_ignores_same_id_retried_after_selection(client, monkeypatch, destination):
+    state = client.state_ref
+    store = state.task_store
+    task_id = "abc123456789"
+    snapshot = {"id": task_id, "key": "source", "status": "failed", "finished_at": 1,
+                "owner_user_id": store.default_owner_user_id()}
+    store.save_task_snapshot(destination, task_id, snapshot, prune=False)
+    if destination == "device":
+        store.register_export_task(snapshot)
+        store.update_export_from_task(task_id, snapshot)
+    monkeypatch.setattr("app.task_store.ADMIN_TASK_HISTORY_LIMIT", 0)
+    original = store._prune_terminal
+
+    def retry_before_removal(key, candidate):
+        store.prepare_retry(destination, key, {**snapshot, "status": "queued", "finished_at": None})
+        append_task_log(root, key, "new attempt")
+        return original(key, candidate)
+
+    root = store.export_root if destination == "device" else state.runtime.media_dir
+    monkeypatch.setattr(store, "_prune_terminal", retry_before_removal)
+    assert store.cleanup_task_history() == 0
+    assert store.task_record(task_id)["status"] == "queued"
+    assert task_log_path(root, task_id).read_text(encoding="utf-8") == "new attempt"
+    if destination == "device":
+        assert store.export_record(task_id)["state"] == "preparing"
 
 
 def test_task_retention_is_per_user_and_preserves_active_and_admin(

@@ -6,9 +6,13 @@ import sqlite3
 import threading
 import time
 import zipfile
+import uuid
+from contextlib import contextmanager
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
+from app.artifacts import export_relative_path, final_relative_path
 from app.auth import ROLE_ADMIN, ROLE_USER
 from app.constants import (
     ADMIN_TASK_HISTORY_LIMIT,
@@ -17,7 +21,7 @@ from app.constants import (
     TERMINAL_STATUSES,
 )
 from app.database import Database
-from app.index_store import IndexStore, UnsafeIndexPathError
+from app.index_store import IndexStore
 from app.path_safety import UnsafePathError, relative_posix, resolve_under
 from app.task_logs import delete_task_log, read_task_log
 
@@ -46,6 +50,12 @@ class TaskStore:
         self._snapshot_last_write: dict[str, float] = {}
         self._snapshot_last_status: dict[str, str] = {}
         self._last_snapshot_prune = 0.0
+        self._export_locks_guard = threading.Lock()
+        self._export_locks: dict[str, tuple[Any, int]] = {}
+        self._pending_writes: dict[str, tuple[str, dict[str, Any] | None]] = {}
+        self.on_repair: dict[str, Callable[[], None]] = {}
+        self.retry_index: Callable[[], None] | None = None
+        self.export_index.set_recovery(self._recover_export_index)
         self._stop = threading.Event()
         self._cleaner = threading.Thread(
             target=self._cleanup_loop,
@@ -58,6 +68,24 @@ class TaskStore:
         self._stop.set()
         if threading.current_thread() is not self._cleaner:
             self._cleaner.join(timeout=2)
+        self.retry_writes()
+
+    @contextmanager
+    def export_lock(self, task_id: str) -> Iterator[None]:
+        """Serialize one export's lifecycle without blocking unrelated packages."""
+        with self._export_locks_guard:
+            lock, users = self._export_locks.get(task_id, (threading.RLock(), 0))
+            self._export_locks[task_id] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._export_locks_guard:
+                _, users = self._export_locks[task_id]
+                if users == 1:
+                    del self._export_locks[task_id]
+                else:
+                    self._export_locks[task_id] = (lock, users - 1)
 
     @property
     def export_root(self) -> Path:
@@ -170,20 +198,84 @@ class TaskStore:
         return payload
 
     def load_task_snapshots(self, destination: str) -> list[dict[str, Any]]:
-        self.cleanup_task_history()
         rows = self.database.all(
             "SELECT tr.*,u.username,u.display_name,u.role FROM task_records tr "
-            "LEFT JOIN users u ON u.id=tr.owner_user_id WHERE tr.destination=? "
-            "ORDER BY tr.created_at ASC,tr.id ASC LIMIT ?",
-            (destination, _MAX_LOADED_TASKS),
+            "LEFT JOIN users u ON u.id=tr.owner_user_id WHERE tr.destination=? AND "
+            "(tr.status IN ('queued','running') OR tr.id IN ("
+            "SELECT id FROM task_records WHERE destination=? AND status NOT IN ('queued','running') "
+            "ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT ?)) "
+            "ORDER BY CASE WHEN tr.status IN ('queued','running') THEN tr.created_at "
+            "ELSE COALESCE(tr.finished_at,tr.created_at) END,tr.id",
+            (destination, destination, _MAX_LOADED_TASKS),
         )
         return [self._record_payload(row) for row in rows]
+
+    def _write_change(
+        self, destination: str, task_id: str, payload: dict[str, Any] | None
+    ) -> None:
+        if destination == "device" and payload and payload.get("status") in TERMINAL_STATUSES:
+            if payload["status"] == "success":
+                payload = {
+                    **payload,
+                    "export_expires_at": float(payload.get("finished_at") or time.time())
+                    + self.runtime.export_ttl_sec,
+                }
+            with self.database.transaction():
+                self.save_task_snapshot(destination, task_id, payload, prune=False)
+                self._update_export_from_task(task_id, payload)
+        else:
+            self.save_task_snapshot(destination, task_id, payload, prune=False)
+
+    def persist_change(
+        self, destination: str, task_id: str, payload: dict[str, Any] | None
+    ) -> None:
+        with self.export_lock(task_id):
+            try:
+                self._write_change(destination, task_id, payload)
+            except (OSError, sqlite3.OperationalError):
+                self._pending_writes[task_id] = (destination, payload)
+                return
+            self._pending_writes.pop(task_id, None)
+        if self.on_repair and payload and payload.get("status") in TERMINAL_STATUSES:
+            self.cleanup_task_history(owner_user_id=payload.get("owner_user_id"))
+
+    def retry_writes(self) -> None:
+        changed = set()
+        # Each entry belongs to the same task lock as retry, deletion and publication.
+        for task_id, pending in list(islice(self._pending_writes.items(), 64)):
+            with self.export_lock(task_id):
+                if self._pending_writes.get(task_id) is not pending:
+                    continue
+                destination, payload = pending
+                try:
+                    self._write_change(destination, task_id, payload)
+                except (OSError, sqlite3.Error, ValueError):
+                    self._pending_writes.pop(task_id)
+                    self._pending_writes[task_id] = pending
+                    continue
+                self._pending_writes.pop(task_id)
+                changed.add(destination)
+        for destination in changed:
+            if destination in self.on_repair:
+                self.on_repair[destination]()
+
+    def prepare_retry(self, destination: str, task_id: str, payload: dict[str, Any]) -> None:
+        with self.export_lock(task_id):
+            with self.database.transaction():
+                if not self.database.one("SELECT id FROM task_records WHERE id=?", (task_id,)):
+                    raise KeyError("任务不存在")
+                self.save_task_snapshot(destination, task_id, payload, prune=False)
+                if destination == "device":
+                    self._register_export_task(payload)
+            self._pending_writes.pop(task_id, None)
 
     def save_task_snapshot(
         self,
         destination: str,
         task_id: str,
         payload: dict[str, Any] | None,
+        *,
+        prune: bool = True,
     ) -> None:
         if payload is None:
             with self.database.transaction() as connection:
@@ -250,7 +342,7 @@ class TaskStore:
         )
         self._snapshot_last_write[task_id] = now
         self._snapshot_last_status[task_id] = status
-        if status in TERMINAL_STATUSES or now - self._last_snapshot_prune >= 60:
+        if prune and (status in TERMINAL_STATUSES or now - self._last_snapshot_prune >= 60):
             self.cleanup_task_history(now=now, owner_user_id=owner)
             self._last_snapshot_prune = now
 
@@ -350,6 +442,23 @@ class TaskStore:
             connection.execute("DELETE FROM task_snapshots WHERE task_id=?", (task_id,))
         self._snapshot_last_write.pop(task_id, None)
         self._snapshot_last_status.pop(task_id, None)
+        self._pending_writes.pop(task_id, None)
+
+    def delete_terminal_task(self, task_id: str) -> None:
+        with self.export_lock(task_id):
+            row = self.task_record(task_id)
+            if not row:
+                raise KeyError("任务不存在")
+            if row["status"] not in TERMINAL_STATUSES:
+                raise ValueError("排队中或下载中的任务不能直接删除，请先取消")
+            if row["destination"] == "device":
+                self._discard_export(task_id, "discarded")
+            self.delete_task_snapshot(task_id)
+            root = self.export_root if row["destination"] == "device" else self.runtime.media_dir
+            try:
+                delete_task_log(root, task_id)
+            except (OSError, ValueError):
+                pass
 
     def clear_finished_task_snapshots(self, keep_ids: set[str] | None = None) -> int:
         keep_ids = keep_ids or set()
@@ -416,7 +525,7 @@ class TaskStore:
                         encoded,
                     ),
                 )
-                if destination == "device":
+                if destination == "device" and value.get("status") == "queued":
                     preparing_expiry = now + max(
                         self.runtime.export_ttl_sec, 7 * 24 * 3600
                     )
@@ -465,6 +574,10 @@ class TaskStore:
             )
 
     def register_export_task(self, task: dict[str, Any]) -> None:
+        with self.export_lock(str(task["id"])):
+            self._register_export_task(task)
+
+    def _register_export_task(self, task: dict[str, Any]) -> None:
         now = time.time()
         owner = str(task.get("owner_user_id") or self.default_owner_user_id())
         if not owner:
@@ -510,10 +623,82 @@ class TaskStore:
             return None
         return value if isinstance(value, dict) else None
 
+    def _recover_export_index(self, backup: dict[str, Any]) -> dict[str, Any]:
+        entries = {}
+        for row in self.database.all(
+            "SELECT task_id,task_payload_json FROM exports "
+            "WHERE state IN ('preparing','ready','cleanup_pending') ORDER BY created_at"
+        ):
+            task = self._decode_payload(row)
+            key = task.get("_queue_key")
+            output = task.get("output_path")
+            if key and output and task.get("id") == row["task_id"]:
+                entry = backup.get(key, {})
+                entries[key] = entry if entry.get("path") == output else {
+                    "path": output, "files": task.get("files", []), "title": task.get("title", ""),
+                }
+        return entries
+
+    def recover_exports(self) -> None:
+        """Repair interrupted legacy registration without replaying completed exports."""
+        now = time.time()
+        rows = self.database.all(
+            "SELECT tr.*,e.created_at AS registered,e.expires_at AS expiry "
+            "FROM task_records tr LEFT JOIN exports e ON e.task_id=tr.id "
+            "WHERE tr.destination='device' AND tr.status='success' AND tr.finished_at>? "
+            "AND (e.task_id IS NULL OR (e.owner_user_id=tr.owner_user_id AND "
+            "e.source_key=tr.source_key AND e.state='preparing' AND e.downloaded_at IS NULL "
+            "AND e.expires_at>? AND CASE WHEN json_valid(e.task_payload_json) THEN "
+            "json_extract(e.task_payload_json,'$.status') IN ('queued','running') ELSE 0 END))",
+            (now - self.runtime.export_ttl_sec, now),
+        )
+        for row in rows:
+            task = self._record_payload(row)
+            key = task.get("_queue_key")
+            if not key or not task.get("output_path") or not task["started_at"]:
+                continue
+            deadline = task.get("export_expires_at") or row["expiry"]
+            if not isinstance(deadline, (int, float)) or deadline <= now:
+                continue
+            try:
+                entry = self.export_index.get_valid(key)
+                if (
+                    not entry or entry.get("path") != task["output_path"]
+                    or not task.get("files") or entry.get("files") != task["files"]
+                ):
+                    continue
+                if not task["started_at"] <= float(entry.get("finished_at") or 0) <= task["finished_at"]:
+                    continue
+                if row["registered"] is None:
+                    # A missing row alone is not evidence of a still valid export.
+                    if task["output_path"] != export_relative_path(task["id"]):
+                        continue
+                    if self.device_download_history_for_sources(
+                        task["owner_user_id"], [task["source_key"]]
+                    ).get(task["source_key"], 0) >= task["started_at"]:
+                        continue
+                expiry = min(deadline, row["expiry"] or deadline, task["finished_at"] + self.runtime.export_ttl_sec)
+                with self.export_lock(task["id"]), self.database.transaction():
+                    if row["registered"] is None:
+                        self._register_export_task(task)
+                    self.database.execute(
+                        "UPDATE exports SET task_payload_json=?,expires_at=? "
+                        "WHERE task_id=? AND state='preparing'",
+                        (row["payload_json"], expiry, task["id"]),
+                    )
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+
     def prepare_export(
         self,
         task_id: str,
         task: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self.export_lock(task_id):
+            return self._prepare_export(task_id, task)
+
+    def _prepare_export(
+        self, task_id: str, task: dict[str, Any] | None
     ) -> dict[str, Any]:
         row = self.export_record(task_id)
         if not row:
@@ -522,7 +707,8 @@ class TaskStore:
             return row
         if row["state"] in {"downloaded", "expired", "discarded", "cleanup_pending"}:
             raise ValueError("设备导出文件已清理")
-        task = dict(task or self.export_task_payload(task_id) or {})
+        # A caller may have read a successful snapshot before an in-place retry.
+        task = dict(self._decode_payload(row) or task or {})
         if task.get("status") != "success":
             raise ValueError("导出任务尚未下载完成")
         files: list[Path] = []
@@ -547,25 +733,26 @@ class TaskStore:
                 else None
             )
             used: set[str] = set()
-            with zipfile.ZipFile(
-                path,
-                "w",
-                compression=zipfile.ZIP_STORED,
-                allowZip64=True,
-            ) as archive:
-                for number, source in enumerate(files, 1):
-                    try:
-                        arcname = (
-                            source.relative_to(output_base).as_posix()
-                            if output_base
-                            else source.name
-                        )
-                    except ValueError:
-                        arcname = source.name
-                    if arcname in used:
-                        arcname = f"{number:03d}-{arcname}"
-                    used.add(arcname)
-                    archive.write(source, arcname=arcname)
+            temporary = package_dir / f".{uuid.uuid4().hex}.zip.tmp"
+            try:
+                with zipfile.ZipFile(
+                    temporary, "x", compression=zipfile.ZIP_STORED, allowZip64=True
+                ) as archive:
+                    for number, source in enumerate(files, 1):
+                        try:
+                            arcname = (
+                                source.relative_to(output_base).as_posix()
+                                if output_base else source.name
+                            )
+                        except ValueError:
+                            arcname = source.name
+                        if arcname in used:
+                            arcname = f"{number:03d}-{arcname}"
+                        used.add(arcname)
+                        archive.write(source, arcname=arcname)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
         relative_path = relative_posix(self.export_root, path)
         now = time.time()
         self.database.execute(
@@ -602,6 +789,10 @@ class TaskStore:
         )
 
     def resolve_export(self, task_id: str) -> tuple[dict[str, Any], Path]:
+        with self.export_lock(task_id):
+            return self._resolve_export(task_id)
+
+    def _resolve_export(self, task_id: str) -> tuple[dict[str, Any], Path]:
         row = self.export_record(task_id)
         if not row:
             raise KeyError("设备导出记录不存在")
@@ -621,23 +812,23 @@ class TaskStore:
     def _cleanup_export_files(self, row: dict[str, Any]) -> list[str]:
         errors: list[str] = []
         root = self.export_root
-        candidates: set[Path] = set()
-        relative_path = str(row.get("relative_path") or "")
-        if relative_path:
-            try:
-                candidates.add(resolve_under(root, relative_path))
-            except UnsafePathError as exc:
-                errors.append(str(exc))
-        candidates.add(resolve_under(root, f"packages/{row['task_id']}"))
+        task_id = str(row["task_id"])
+        candidates = {resolve_under(root, f"packages/{task_id}")}
         payload = self._decode_payload(row)
         queue_key = str(payload.get("_queue_key") or row.get("source_key") or "")
-        try:
-            entry = self.export_index.get(queue_key)
-            output_relative = str((entry or {}).get("path") or "")
-            if output_relative:
-                candidates.add(resolve_under(root, output_relative))
-        except (UnsafePathError, UnsafeIndexPathError) as exc:
-            errors.append(str(exc))
+        output = export_relative_path(task_id)
+        candidates.add(resolve_under(root, output))
+        legacy = str(payload.get("output_path") or "")
+        if legacy and legacy != output and legacy == final_relative_path(queue_key, "device"):
+            # Old versions shared one output directory for successive exports.
+            newer = self.database.one(
+                "SELECT task_id FROM exports WHERE owner_user_id=? AND source_key=? "
+                "AND task_id<>? AND created_at>=? LIMIT 1",
+                (row.get("owner_user_id"), row.get("source_key"), task_id, row["created_at"]),
+            )
+            if not newer and payload.get("id") == task_id:
+                output = legacy
+                candidates.add(resolve_under(root, output))
         for path in sorted(candidates, key=lambda item: len(item.parts), reverse=True):
             try:
                 if not path.exists():
@@ -653,7 +844,7 @@ class TaskStore:
             except (OSError, UnsafePathError) as exc:
                 errors.append(str(exc))
         try:
-            self.export_index.discard_entry(queue_key)
+            self.export_index.discard_entry(queue_key, expected_path=output)
         except (OSError, UnsafePathError) as exc:
             errors.append(str(exc))
         for path in candidates:
@@ -666,7 +857,11 @@ class TaskStore:
                 parent = parent.parent
         return errors
 
-    def complete_export(self, task_id: str) -> None:
+    def complete_export(self, task_id: str, *, expected_created_at: float | None = None) -> None:
+        with self.export_lock(task_id):
+            self._complete_export(task_id, expected_created_at=expected_created_at)
+
+    def _complete_export(self, task_id: str, *, expected_created_at: float | None) -> None:
         now = time.time()
         with self.database.transaction() as connection:
             raw = connection.execute(
@@ -675,6 +870,8 @@ class TaskStore:
             if raw is None:
                 return
             row = dict(raw)
+            if expected_created_at is not None and float(row["created_at"]) != expected_created_at:
+                return
             state = str(row.get("state") or "")
             target = str(row.get("cleanup_target_state") or "")
             if state == "cleanup_pending" and target != "downloaded":
@@ -720,10 +917,19 @@ class TaskStore:
         )
 
     def discard_export(self, task_id: str, state: str = "discarded") -> bool:
+        with self.export_lock(task_id):
+            return self._discard_export(task_id, state)
+
+    def _discard_export(self, task_id: str, state: str) -> bool:
         row = self.export_record(task_id)
         if not row:
             return False
-        errors = self._cleanup_export_files(row)
+        if row["state"] in {"downloaded", "expired", "discarded", "cleanup_pending"}:
+            return True
+        try:
+            errors = self._cleanup_export_files(row)
+        except (OSError, UnsafePathError) as exc:
+            errors = [str(exc)]
         if errors:
             self.database.execute(
                 "UPDATE exports SET state='cleanup_pending',cleanup_target_state=?,"
@@ -738,6 +944,10 @@ class TaskStore:
         return True
 
     def retry_export_cleanup(self, task_id: str) -> None:
+        with self.export_lock(task_id):
+            self._retry_export_cleanup(task_id)
+
+    def _retry_export_cleanup(self, task_id: str) -> None:
         row = self.export_record(task_id)
         if not row or str(row.get("state") or "") != "cleanup_pending":
             return
@@ -759,26 +969,34 @@ class TaskStore:
         task_id: str,
         payload: dict[str, Any] | None,
     ) -> None:
+        with self.export_lock(task_id):
+            self._update_export_from_task(task_id, payload)
+
+    def _update_export_from_task(
+        self, task_id: str, payload: dict[str, Any] | None
+    ) -> None:
         if payload is None:
             return
         status = str(payload.get("status") or "")
         if status not in TERMINAL_STATUSES:
             return
         row = self.export_record(task_id)
-        if not row:
+        if not row or row["state"] != "preparing":
             return
         value = dict(payload)
         value["destination"] = "device"
         value["log_tail"] = str(value.get("log_tail") or "")[-12_000:]
         encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        now = time.time()
+        expires_at = value.get("export_expires_at") or (
+            float(value.get("finished_at") or time.time()) + self.runtime.export_ttl_sec
+        )
         if status == "success":
             self.database.execute(
                 "UPDATE exports SET title=?,error='',expires_at=?,task_payload_json=? "
                 "WHERE task_id=?",
                 (
                     str(value.get("title") or row["title"])[:500],
-                    now + self.runtime.export_ttl_sec,
+                    expires_at,
                     encoded,
                     task_id,
                 ),
@@ -794,7 +1012,7 @@ class TaskStore:
                         or value.get("progress_message")
                         or ""
                     )[-3000:],
-                    now + self.runtime.export_ttl_sec,
+                    expires_at,
                     encoded,
                     task_id,
                 ),
@@ -822,13 +1040,13 @@ class TaskStore:
             "SELECT id,role FROM users" + (" WHERE id=?" if owner_user_id else ""),
             (owner_user_id,) if owner_user_id else (),
         )
-        stale: set[str] = set()
+        stale: dict[str, dict[str, Any]] = {}
         for user in user_rows:
             user_id = str(user["id"])
             role = str(user.get("role") or ROLE_USER)
             terminal = self.database.all(
-                "SELECT tr.id,tr.destination,tr.finished_at,tr.created_at,"
-                "e.state AS export_state FROM task_records tr "
+                "SELECT tr.id,tr.destination,tr.status,tr.finished_at,tr.created_at,"
+                "e.state AS export_state,e.created_at AS registered FROM task_records tr "
                 "LEFT JOIN exports e ON e.task_id=tr.id WHERE tr.owner_user_id=? "
                 "AND tr.status IN ('success','skipped','failed','cancelled') "
                 "ORDER BY COALESCE(tr.finished_at,tr.created_at) DESC,"
@@ -842,72 +1060,90 @@ class TaskStore:
             ]
             if role == ROLE_ADMIN:
                 stale.update(
-                    str(row["id"]) for row in removable[ADMIN_TASK_HISTORY_LIMIT:]
+                    (str(row["id"]), row) for row in removable[ADMIN_TASK_HISTORY_LIMIT:]
                 )
                 continue
             cutoff = current - NORMAL_USER_TASK_RETENTION_DAYS * 24 * 3600
             stale.update(
-                str(row["id"])
+                (str(row["id"]), row)
                 for row in removable
                 if float(row.get("finished_at") or row.get("created_at") or 0) < cutoff
             )
             kept = [row for row in removable if str(row["id"]) not in stale]
             stale.update(
-                str(row["id"]) for row in kept[NORMAL_USER_TASK_HISTORY_LIMIT:]
+                (str(row["id"]), row) for row in kept[NORMAL_USER_TASK_HISTORY_LIMIT:]
             )
 
         removed = 0
-        for task_id in sorted(stale):
-            row = self.database.one(
-                "SELECT destination FROM task_records WHERE id=?",
-                (task_id,),
-            )
-            if not row:
-                continue
-            export = self.export_record(task_id)
-            if export and str(export.get("state") or "") in _PROTECTED_EXPORT_STATES:
-                continue
-            if export:
-                try:
-                    self.discard_export(task_id, "expired")
-                except (OSError, ValueError):
-                    continue
-                self.database.execute("DELETE FROM exports WHERE task_id=?", (task_id,))
-            root = self.export_root if row["destination"] == "device" else self.runtime.media_dir
+        for task_id, candidate in stale.items():
             try:
-                delete_task_log(root, task_id)
-            except (OSError, ValueError):
-                pass
-            with self.database.transaction() as connection:
-                connection.execute("DELETE FROM task_records WHERE id=?", (task_id,))
-                connection.execute(
-                    "DELETE FROM task_snapshots WHERE task_id=?",
-                    (task_id,),
-                )
-                connection.execute(
-                    "DELETE FROM audit_log WHERE action LIKE 'download.%' AND detail LIKE ?",
-                    (f"%task={task_id}%",),
-                )
-            self._snapshot_last_write.pop(task_id, None)
-            self._snapshot_last_status.pop(task_id, None)
-            removed += 1
+                with self.export_lock(task_id):
+                    if self._prune_terminal(task_id, candidate):
+                        removed += 1
+            except (OSError, ValueError, sqlite3.Error):
+                continue
         return removed
+
+    def _prune_terminal(self, task_id: str, candidate: dict[str, Any]) -> bool:
+        if task_id in self._pending_writes:
+            return False
+        current = self.database.one(
+            "SELECT tr.status,tr.finished_at,e.state AS export_state,e.created_at AS registered "
+            "FROM task_records tr LEFT JOIN exports e ON e.task_id=tr.id WHERE tr.id=?",
+            (task_id,),
+        )
+        if not current or any(current[k] != candidate[k] for k in current):
+            return False
+        if current["export_state"]:
+            self._discard_export(task_id, "expired")
+            if (self.export_record(task_id) or {}).get("state") == "cleanup_pending":
+                return False
+        root = self.export_root if candidate["destination"] == "device" else self.runtime.media_dir
+        try:
+            delete_task_log(root, task_id)
+        except ValueError:
+            # Legacy IDs without a valid log path still expire under the normal policy.
+            pass
+        with self.database.transaction() as connection:
+            connection.execute("DELETE FROM exports WHERE task_id=?", (task_id,))
+            connection.execute("DELETE FROM task_records WHERE id=?", (task_id,))
+            connection.execute("DELETE FROM task_snapshots WHERE task_id=?", (task_id,))
+            connection.execute(
+                "DELETE FROM audit_log WHERE action LIKE 'download.%' AND detail LIKE ?",
+                (f"%task={task_id}%",),
+            )
+        self._snapshot_last_write.pop(task_id, None)
+        self._snapshot_last_status.pop(task_id, None)
+        return True
+
+    def _expire_export_if_due(self, task_id: str, now: float) -> None:
+        with self.export_lock(task_id):
+            row = self.export_record(task_id)
+            if row and row["state"] in {"preparing", "ready", "failed", "cancelled", "skipped"} and float(row["expires_at"]) <= now:
+                self.discard_export(task_id, "expired")
 
     def _cleanup_loop(self) -> None:
         while not self._stop.wait(60):
-            now = time.time()
+            for operation in (self.retry_writes, self.retry_index, self._cleanup_exports, self.cleanup_task_history):
+                if operation is not None:
+                    try:
+                        operation()
+                    except (OSError, sqlite3.Error, ValueError):
+                        continue
+
+    def _cleanup_exports(self) -> None:
+        now = time.time()
+        rows = self.database.all(
+            "SELECT task_id,state FROM exports WHERE "
+            "((state IN ('preparing','ready','failed','cancelled','skipped') "
+            "AND expires_at<=?) OR state='cleanup_pending')",
+            (now,),
+        )
+        for row in rows:
             try:
-                rows = self.database.all(
-                    "SELECT task_id,state FROM exports WHERE "
-                    "((state IN ('preparing','ready','failed','cancelled','skipped') "
-                    "AND expires_at<=?) OR state='cleanup_pending')",
-                    (now,),
-                )
-                for row in rows:
-                    if row["state"] == "cleanup_pending":
-                        self.retry_export_cleanup(str(row["task_id"]))
-                    else:
-                        self.discard_export(str(row["task_id"]), "expired")
-                self.cleanup_task_history(now=now)
+                if row["state"] == "cleanup_pending":
+                    self.retry_export_cleanup(str(row["task_id"]))
+                else:
+                    self._expire_export_if_due(str(row["task_id"]), now)
             except (OSError, sqlite3.Error, ValueError):
                 continue

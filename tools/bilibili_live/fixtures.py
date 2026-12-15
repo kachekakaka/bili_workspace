@@ -62,6 +62,7 @@ _TIME_KEYS = {
 _ALLOWED_SANITIZED_STRINGS = {
     "",
     "0",
+    "10001",
     "01:00",
     "BV1TEST00001",
     "https://example.invalid/public",
@@ -160,6 +161,8 @@ def _string_placeholder(key: str) -> str:
     lowered = key.casefold()
     if lowered in {"bvid", "bv_id"} or lowered.endswith("_bvid"):
         return "BV1TEST00001"
+    if lowered in {"mid", "uid", "owner_mid"} or lowered.endswith("_uid"):
+        return "10001"
     if lowered in {"duration", "length"}:
         return "01:00"
     if lowered == "order":

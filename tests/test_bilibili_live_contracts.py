@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -16,9 +21,11 @@ from tools.bilibili_live.contracts import (
     LiveMarker,
     copy_credentials,
     create_live_run,
+    iter_run_files,
     load_live_marker,
     read_summary,
     remove_run_credentials,
+    run_size_bytes,
     snapshot_file,
     update_summary,
     validate_test_root,
@@ -28,6 +35,7 @@ from tools.bilibili_live.fixtures import (
     RecordingClient,
     build_structural_candidates,
     compare_and_write_candidates,
+    sanitize_public_json,
     validate_candidate_directory,
 )
 from tools.bilibili_live.maintenance import (
@@ -35,9 +43,102 @@ from tools.bilibili_live.maintenance import (
     list_stale_runs,
     refresh_fixtures_from_run,
 )
+from tools.t_project_isolation import create_run
 
 
 BVIDS = tuple(f"BV1TEST0000{index}" for index in range(1, 9))
+
+
+@pytest.mark.parametrize("login_state,reason", [
+    ("missing", "隔离登录文件缺失"),
+    ("malformed", "隔离登录文件缺少必要会话字段"),
+    ("invalid", "在线校验确认登录已失效"),
+    ("unknown", "登录文件存在，但在线校验失败"),
+])
+def test_live_login_failure_reports_only_safe_category(tmp_path, monkeypatch, login_state, reason):
+    from tools.bilibili_live.api import LiveApi
+
+    with LiveApi("http://127.0.0.1:1", tmp_path) as api:
+        monkeypatch.setattr(api, "get", lambda *args, **kwargs: {
+            "data": {"logged_in": False, "login_state": login_state, "message": "private diagnostic"},
+        })
+        with pytest.raises(LiveBlockedError) as caught:
+            api.verify_login()
+        assert reason in str(caught.value)
+        assert "private diagnostic" not in str(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_live_size_ignores_removed_temporary_entries_but_inventory_remains_strict(tmp_path, monkeypatch, kind):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run = create_run(workspace, tmp_path / "runs")
+    (run / "tmp/keep.bin").write_bytes(b"keep")
+    baseline = run_size_bytes(run, workspace)
+    transient = run / "tmp/disappearing"
+
+    def create_transient():
+        if kind == "directory":
+            transient.mkdir()
+        else:
+            transient.write_bytes(b"temporary")
+
+    original = Path.iterdir
+
+    def enumerate_then_remove(directory):
+        entries = list(original(directory))
+        if directory == transient.parent and transient.exists():
+            transient.rmdir() if kind == "directory" else transient.unlink()
+        return iter(entries)
+
+    create_transient()
+    monkeypatch.setattr(Path, "iterdir", enumerate_then_remove)
+    assert run_size_bytes(run, workspace) == baseline
+    create_transient()
+    with pytest.raises(LiveInconclusiveError, match="消失"):
+        list(iter_run_files(run, workspace))
+
+
+def test_live_size_handles_file_removed_between_inventory_and_measurement(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run = create_run(workspace, tmp_path / "runs")
+    baseline = run_size_bytes(run, workspace)
+    transient = run / "tmp/disappearing"
+    transient.write_bytes(b"temporary")
+    original = Path.lstat
+    observed = 0
+
+    def inspect_then_remove(path):
+        nonlocal observed
+        if path == transient:
+            observed += 1
+            if observed == 2:
+                transient.unlink()
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", inspect_then_remove)
+    assert run_size_bytes(run, workspace) == baseline
+    assert observed == 2
+
+
+@pytest.mark.parametrize("mode", [stat.S_IFLNK, stat.S_IFIFO])
+def test_live_size_still_rejects_nonregular_entries(tmp_path, monkeypatch, mode):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run = create_run(workspace, tmp_path / "runs")
+    invalid = run / "tmp/invalid"
+    invalid.write_bytes(b"placeholder")
+    original = Path.lstat
+
+    def invalid_type(path):
+        if path == invalid:
+            return SimpleNamespace(st_mode=mode, st_file_attributes=0, st_size=11)
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", invalid_type)
+    with pytest.raises(LiveInconclusiveError, match="重解析点|非常规文件"):
+        run_size_bytes(run, workspace)
 
 
 def credential_source(tmp_path: Path) -> Path:
@@ -177,6 +278,16 @@ def test_recording_and_structural_candidate_exclude_nav_and_real_values(
     assert len(variants[0]["data"]["items"]) == 1
 
 
+@pytest.mark.parametrize("key", ["mid", "uid", "owner_mid", "creator_uid"])
+@pytest.mark.parametrize("identifier", [998877, "998877"])
+def test_sanitized_uid_preserves_type_and_remains_a_valid_identifier(key, identifier) -> None:
+    sanitized = sanitize_public_json({key: identifier})[key]
+    assert type(sanitized) is type(identifier)
+    assert sanitized != identifier
+    assert str(sanitized).isdigit()
+    assert int(sanitized) == 10001
+
+
 def test_fixture_drift_writes_only_sanitized_candidate(tmp_path: Path) -> None:
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -303,6 +414,100 @@ def test_fixture_refresh_rebuilds_candidate_from_same_run_raw_response(
             workspace_root=workspace,
             tracked_root=tracked,
         )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows WinINet 缓存布局")
+def test_browser_environment_prepares_plain_legacy_cache_and_rejects_file(tmp_path):
+    from tools.bilibili_live.browser import _browser_environment
+    from tools.bilibili_live.contracts import is_reparse
+
+    run = tmp_path / "browser-run"
+    run.mkdir()
+    environment = _browser_environment(run)
+    cache = Path(environment["USERPROFILE"]) / "AppData/Local/Microsoft/Windows/INetCache/Content.IE5"
+    assert cache.is_dir() and not is_reparse(cache)
+    assert _browser_environment(run) == environment
+    other = tmp_path / "invalid-browser-run"
+    occupied = other / "home/AppData/Local/Microsoft/Windows/INetCache/Content.IE5"
+    occupied.parent.mkdir(parents=True)
+    occupied.write_text("occupied", encoding="utf-8")
+    with pytest.raises(LiveInconclusiveError, match="缓存目录类型"):
+        _browser_environment(other)
+
+
+def test_submission_page_wait_uses_supported_playwright_argument():
+    from unittest.mock import create_autospec
+    from playwright.sync_api import Page
+    from tools.bilibili_live.browser import _select_submission_page
+
+    page = create_autospec(Page, instance=True)
+    page.locator.return_value.count.return_value = 1
+    _select_submission_page(page, 2)
+    assert page.wait_for_function.call_args.kwargs["arg"] == 2
+
+
+def test_source_interpreter_retains_venv_and_owned_process_identity(tmp_path, tmp_env):
+    from tools.bilibili_live.processes import source_product_process
+
+    host = source_product_process(workspace_root=Path(__file__).resolve().parents[1],
+                                  run_root=tmp_path, tools_dir=tmp_env.bbdown_dir)
+    command = host.command[:host.command.index("-m")] + [
+        "-c", "import os,sys,json,fastapi; print(json.dumps([os.getpid(),sys.prefix]))",
+    ]
+    process = subprocess.Popen(command, env=host.environment, cwd=host.cwd,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+    try:
+        output, error = process.communicate(timeout=30)
+        assert process.returncode == 0, error
+        pid, prefix = json.loads(output)
+        assert pid == process.pid
+        assert Path(prefix).resolve() == Path(sys.prefix).resolve()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+
+
+def test_source_host_initializes_isolated_admin_setup(tmp_path, tmp_env, monkeypatch):
+    from tools.bilibili_live import source_host
+    from tools.bilibili_live.processes import source_environment
+
+    workspace = Path(__file__).resolve().parents[1]
+    source = credential_source(tmp_path)
+    run = create_live_run(
+        workspace_root=workspace,
+        test_root=tmp_path / "runs",
+        credential_source=source,
+        marker=load_live_marker(source),
+        impact="playback", target="source",
+        source_identity={"commit": "0" * 40, "dirty": True},
+        environ={"LOCALAPPDATA": str(tmp_path / "other")},
+    )
+    environment = source_environment(workspace_root=workspace, run_root=run, port=18765,
+                                     tools_dir=tmp_env.bbdown_dir)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+
+    class ApplicationCreated(Exception):
+        pass
+
+    def inspect_state(state):
+        try:
+            config = state.config_store.get()
+            assert config.download_path() == run / "runtime/downloads"
+            assert config.bbdown_path() == tmp_env.bbdown_dir
+            assert state.runtime.bbdown_credentials_dir == run / "runtime/config/bbdown"
+            assert state.runtime.host == "127.0.0.1"
+            assert state.runtime.auth_required
+            assert (run / "runtime/config/bootstrap-token.txt").is_file()
+        finally:
+            state.stop()
+        raise ApplicationCreated
+
+    monkeypatch.setattr(source_host, "create_app", inspect_state)
+    with pytest.raises(ApplicationCreated):
+        source_host.run_source_host(workspace, run, 18765)
 
 
 def test_live_summary_rejects_boolean_schema_version(tmp_path: Path) -> None:

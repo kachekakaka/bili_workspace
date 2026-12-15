@@ -32,6 +32,10 @@ def work_relative_path(key: str, task_id: str) -> str:
     return f".bili_tmp/{target_dir_name(key)}-{task_id}"
 
 
+def export_relative_path(task_id: str) -> str:
+    return f"tasks/{task_id}"
+
+
 def _remove_existing(path: Path) -> None:
     if path.is_symlink():
         raise UnsafePathError(f"拒绝操作符号链接: {path}")
@@ -120,6 +124,8 @@ def promote_work_dir(
     task_id: str,
     *,
     final_rel: str | None = None,
+    replace_existing: bool = True,
+    retry_files: list[dict[str, Any]] | None = None,
 ) -> Promotion:
     """Stage a validated replacement while retaining the old target for rollback."""
     base = Path(download_dir).resolve()
@@ -144,6 +150,10 @@ def promote_work_dir(
         if final.exists() or final.is_symlink():
             if final.is_symlink():
                 raise UnsafePathError(f"最终目录是符号链接: {final}")
+            if not replace_existing:
+                current = discover_media_files(base, final) if final.is_dir() else None
+                if current is None or (current and current != retry_files):
+                    raise FileExistsError("已有媒体文件，已保留原作品")
             os.replace(final, backup)
             moved_old = True
         os.replace(work, final)

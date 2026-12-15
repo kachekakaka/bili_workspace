@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -170,6 +171,57 @@ def test_cleanup_refuses_tampered_run(tmp_path: Path) -> None:
     with pytest.raises(isolation.IsolationError, match="缺少普通所有权标记"):
         isolation.cleanup_run(run_root, workspace)
     assert run_root.is_dir()
+
+
+def test_cleanup_handles_readonly_git_objects(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    run = isolation.create_run(workspace, tmp_path / "runs", "readonly")
+    obj = run / "pytest" / "clone" / ".git" / "objects" / "object"
+    obj.parent.mkdir(parents=True)
+    obj.write_bytes(b"synthetic git object")
+    obj.chmod(stat.S_IREAD)
+    isolation.cleanup_run(run, workspace)
+    assert not run.exists()
+
+
+def test_partial_cleanup_keeps_ownership_and_can_resume(tmp_path: Path, monkeypatch) -> None:
+    workspace = _workspace(tmp_path)
+    run = isolation.create_run(workspace, tmp_path / "runs", "partial")
+    neighbor = isolation.create_run(workspace, tmp_path / "runs", "neighbor")
+    original = isolation.shutil.rmtree
+
+    def fail_on_pytest(path, **kwargs):
+        if Path(path).name == "pytest":
+            raise PermissionError("synthetic open file")
+        return original(path, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(isolation.shutil, "rmtree", fail_on_pytest)
+        with pytest.raises(PermissionError, match="synthetic open file"):
+            isolation.cleanup_run(run, workspace)
+    assert (run / isolation.RUN_MARKER_NAME).is_file()
+    isolation.cleanup_run(run, workspace)
+    assert not run.exists()
+    assert neighbor.is_dir()
+
+
+def test_cleanup_restores_marker_when_final_directory_removal_fails(tmp_path: Path, monkeypatch) -> None:
+    workspace = _workspace(tmp_path)
+    run = isolation.create_run(workspace, tmp_path / "runs", "last-step")
+    original = Path.rmdir
+
+    def fail_on_run(path):
+        if path == run:
+            raise PermissionError("synthetic directory busy")
+        return original(path)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "rmdir", fail_on_run)
+        with pytest.raises(PermissionError, match="directory busy"):
+            isolation.cleanup_run(run, workspace)
+    assert (run / isolation.RUN_MARKER_NAME).is_file()
+    isolation.cleanup_run(run, workspace)
+    assert not run.exists()
 
 
 def test_cli_exposes_only_create_validate_and_cleanup(tmp_path: Path) -> None:

@@ -1,6 +1,8 @@
 import * as implementation from './library-impl.mjs';
 
 export {
+  LIBRARY_SELECTION_LIMIT,
+  selectLibraryItems,
   clearLibrarySessionState,
   librarySortValue,
   libraryResponseSignature,

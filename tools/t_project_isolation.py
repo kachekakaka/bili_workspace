@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -175,6 +176,16 @@ def validate_run(
 ) -> Path:
     """校验运行目录的所有权、直接父子关系和 containment。"""
 
+    return _validate_owned_run(run_root, workspace_root, require_complete=True)
+
+
+def _validate_owned_run(
+    run_root: Path | str,
+    workspace_root: Path | str,
+    *,
+    require_complete: bool,
+) -> Path:
+
     workspace = _resolved(workspace_root, "工作区", must_exist=True)
     run = _resolved(run_root, "运行目录", must_exist=True)
     if not run.is_dir():
@@ -204,11 +215,26 @@ def validate_run(
 
     for relative in RUN_DIRECTORIES:
         directory = run / relative
+        if not require_complete and not os.path.lexists(directory):
+            continue
         if not directory.is_dir() or _is_reparse(directory):
             raise IsolationError(f"运行目录缺少安全子目录: {relative}")
         if not _is_within(directory.resolve(strict=True), run):
             raise IsolationError(f"运行子目录越界: {relative}")
     return run
+
+
+def _retry_readonly_file(function, filename, exc_info) -> None:
+    """仅恢复 Windows 普通只读文件的删除，不吞掉占用或其他权限错误。"""
+    error = exc_info[1]
+    path = Path(filename)
+    if getattr(error, "winerror", None) != 5 or _is_reparse(path):
+        raise error
+    metadata = path.stat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & stat.S_IWRITE:
+        raise error
+    path.chmod(metadata.st_mode | stat.S_IWRITE)
+    function(filename)
 
 
 def cleanup_run(
@@ -217,9 +243,31 @@ def cleanup_run(
 ) -> Path:
     """只删除通过所有权校验的精确运行目录，保留测试根和相邻内容。"""
 
-    run = validate_run(run_root, workspace_root)
+    run = _validate_owned_run(run_root, workspace_root, require_complete=False)
     test_root = run.parent
-    shutil.rmtree(run)
+    marker_path = run / RUN_MARKER_NAME
+    marker = _read_marker(marker_path)
+    identity = run.stat()
+    for child in run.iterdir():
+        if child.name == RUN_MARKER_NAME:
+            continue
+        if child.is_dir() and not _is_reparse(child):
+            shutil.rmtree(child, onerror=_retry_readonly_file)
+        else:
+            try:
+                child.unlink()
+            except OSError:
+                _retry_readonly_file(os.unlink, str(child), sys.exc_info())
+    marker_path.unlink()
+    try:
+        run.rmdir()
+    except OSError:
+        # 最后一步失败时只恢复本次仍持有身份的目录，允许下次精确重试。
+        if not _is_reparse(run) and run.exists():
+            current = run.stat()
+            if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                _write_marker(marker_path, marker)
+        raise
     return test_root
 
 

@@ -1,0 +1,77 @@
+{
+  "kind": "creator-submissions",
+  "schema_version": 1,
+  "variants": [
+    {
+      "code": 0,
+      "data": {
+        "episodic_button": {
+          "text": "text",
+          "uri": "text"
+        },
+        "gaia_data": null,
+        "gaia_res_type": 1,
+        "is_risk": false,
+        "list": {
+          "slist": [],
+          "tlist": {
+            "160": {
+              "count": 1,
+              "name": "text",
+              "tid": 1
+            }
+          },
+          "vlist": [
+            {
+              "aid": 1,
+              "attribute": 1,
+              "author": "text",
+              "bvid": "BV1TEST00001",
+              "comment": 1,
+              "copyright": "text",
+              "created": 1700000000,
+              "description": "text",
+              "elec_arc_badge": "",
+              "elec_arc_type": 1,
+              "enable_vt": 1,
+              "hide_click": false,
+              "is_avoided": 1,
+              "is_charging_arc": false,
+              "is_lesson_finished": 1,
+              "is_lesson_video": 1,
+              "is_live_playback": 1,
+              "is_pay": 1,
+              "is_self_view": false,
+              "is_steins_gate": 1,
+              "is_union_video": 1,
+              "jump_url": "",
+              "length": "01:00",
+              "lesson_update_info": "",
+              "meta": null,
+              "mid": 10001,
+              "pic": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+              "play": 1,
+              "playback_position": 1,
+              "review": 1,
+              "season_id": 1,
+              "subtitle": "",
+              "title": "text",
+              "typeid": 1,
+              "video_review": 1,
+              "view_self_type": 1,
+              "vt": 1,
+              "vt_display": ""
+            }
+          ]
+        },
+        "page": {
+          "count": 1,
+          "pn": 1,
+          "ps": 1
+        }
+      },
+      "message": "text",
+      "ttl": 1
+    }
+  ]
+}

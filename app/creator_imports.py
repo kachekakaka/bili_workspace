@@ -730,8 +730,12 @@ class CreatorImportManager:
         task = self.queue.key_statuses([key]).get(key)
         if task and task.get("status") in {"queued", "running"}:
             return "active"
-        if self.index.get_valid(key) is not None:
-            return "downloaded"
+        try:
+            if self.index.get_valid(key) is not None:
+                return "downloaded"
+        except OSError:
+            # The queue defers this item without holding up later submissions.
+            pass
         if key in self.deletion_store.for_keys([key]):
             return "deleted"
         return ""
@@ -791,6 +795,7 @@ class CreatorImportManager:
                 min_height=job.min_height,
                 owner_user_id=job.owner_user_id,
                 strict=True,
+                defer_unavailable=True,
                 before_publish=persist,
             )
             published = True

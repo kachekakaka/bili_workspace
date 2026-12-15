@@ -8,7 +8,7 @@ import time
 import warnings
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.constants import MEDIA_EXTENSIONS
 from app.io_utils import atomic_write_json
@@ -31,6 +31,9 @@ class IndexStore:
         self._data: dict[str, Any] = {}
         self._revision = 0
         self._known_stamp: tuple[int, int] | None = None
+        self._unavailable = False
+        self._fallback = False
+        self._recover: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         self.set_download_dir(download_dir)
 
     def set_download_dir(self, download_dir: Path) -> None:
@@ -41,23 +44,75 @@ class IndexStore:
             resolved.mkdir(parents=True, exist_ok=True)
             self.download_dir = resolved
             self.path = resolved / INDEX_NAME
-            self._data = self._load()
-            self._known_stamp = self._file_stamp()
-            self._revision += 1
+            self._open_index()
+
+    def _open_index(self) -> None:
+        self._data = {}
+        self._known_stamp = None
+        self._fallback = False
+        self._unavailable = True
+        self._refresh_if_external_change()
+
+    def set_recovery(self, recover: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        """Reconcile a missing/older snapshot before it can be used for writes."""
+        with self._lock:
+            self._recover = recover
+            recovered = self._reconcile(self._data)
+            if recovered is not self._data:
+                self._data = recovered
+                self._revision += 1
+
+    def _reconcile(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not self._recover:
+            return data
+        if self._fallback:
+            return self._recover({k: v for k, v in data.items() if isinstance(v, dict)})
+        # A malformed value does not invalidate other entries or imply a deletion.
+        broken = [key for key, value in data.items() if not isinstance(value, dict)]
+        if not broken:
+            return data
+        restored = self._recover({})
+        result = dict(data)
+        for key in broken:
+            if key in restored:
+                result[key] = restored[key]
+            else:
+                result.pop(key)
+        return result
+
+    @property
+    def unavailable(self) -> bool:
+        return self._unavailable
 
     def _file_stamp(self) -> tuple[int, int] | None:
         try:
             stat = self.path.stat()
-        except OSError:
+        except FileNotFoundError:
             return None
         return stat.st_mtime_ns, stat.st_size
 
     def _refresh_if_external_change(self) -> None:
-        stamp = self._file_stamp()
-        if stamp == self._known_stamp:
+        try:
+            stamp = self._file_stamp()
+            if stamp == self._known_stamp and not self._unavailable:
+                return
+            data = self._load() if stamp is not None else None
+            self._fallback = data is None
+            if data is None:
+                stamp = None
+                backup = self.path.with_suffix(self.path.suffix + ".bak")
+                try:
+                    data = self._data or self._decode(backup)
+                except (FileNotFoundError, ValueError):
+                    data = {}
+            data = self._reconcile(data)
+        except OSError:
+            # A missed read must be retried even if the file stamp never changes.
+            self._unavailable = True
             return
-        self._data = self._load()
-        self._known_stamp = self._file_stamp()
+        self._data = data
+        self._known_stamp = stamp
+        self._unavailable = False
         self._revision += 1
 
     @property
@@ -88,7 +143,7 @@ class IndexStore:
         with self._lock:
             self._refresh_if_external_change()
             token = self._change_token_locked()
-            count = sum(isinstance(value, dict) for value in self._data.values())
+            count = len(self._data)
             if previous_token == token:
                 return token, count, None
             return token, count, {
@@ -107,41 +162,47 @@ class IndexStore:
             raise ValueError("索引顶层必须是 JSON 对象")
         return raw
 
-    def _load(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {}
+    def _load(self) -> dict[str, Any] | None:
         try:
             return self._decode(self.path)
-        except (json.JSONDecodeError, OSError, ValueError) as primary_error:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            corrupt = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
-            try:
-                os.replace(self.path, corrupt)
-            except OSError:
-                corrupt = self.path
-            backup = self.path.with_suffix(self.path.suffix + ".bak")
-            if backup.exists():
-                try:
-                    data = self._decode(backup)
-                    atomic_write_json(self.path, data, backup=False)
-                    warnings.warn(
-                        f"索引损坏，已保留为 {corrupt.name} 并从备份恢复",
-                        RuntimeWarning,
-                    )
-                    return data
-                except (json.JSONDecodeError, OSError, ValueError):
-                    pass
+        except ValueError as primary_error:
+            corrupt = self.path.with_name(f"{self.path.name}.corrupt-{time.time_ns()}")
+            os.replace(self.path, corrupt)
             warnings.warn(
                 f"索引损坏，已保留为 {corrupt.name}: {primary_error}",
                 RuntimeWarning,
             )
-            return {}
+            return None
 
     def _save(self) -> None:
+        if self._unavailable:
+            raise OSError("索引暂不可读，保留原文件")
         self.download_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.path, self._data, backup=True)
-        self._known_stamp = self._file_stamp()
+        self._fallback = False
+        try:
+            self._known_stamp = self._file_stamp()
+        except OSError:
+            # The replacement already committed. Do not roll back its media.
+            self._unavailable = True
         self._revision += 1
+
+    def _commit(self, changes: dict[str, dict[str, Any] | None]) -> None:
+        previous = {key: self._data.get(key) for key in changes}
+        for key, value in changes.items():
+            if value is None:
+                self._data.pop(key, None)
+            else:
+                self._data[key] = value
+        try:
+            self._save()
+        except Exception:
+            for key, value in previous.items():
+                if value is None:
+                    self._data.pop(key, None)
+                else:
+                    self._data[key] = value
+            raise
 
     def get(self, key: str) -> dict[str, Any] | None:
         with self._lock:
@@ -183,11 +244,15 @@ class IndexStore:
         """Return an entry only when at least one recorded media output still exists."""
         with self._lock:
             self._refresh_if_external_change()
+            if self._unavailable:
+                raise OSError("索引暂不可读")
             entry = self._data.get(key)
             if not isinstance(entry, dict):
                 return None
             target = self._entry_target(entry)
             if target is None or not target.exists():
+                if not self.download_dir.is_dir():
+                    raise OSError("媒体目录暂不可读")
                 return None
 
             files = entry.get("files")
@@ -249,8 +314,7 @@ class IndexStore:
             }
             if extra:
                 entry.update(deepcopy(extra))
-            self._data[key] = entry
-            self._save()
+            self._commit({key: entry})
 
     def patch_entry(self, key: str, patch: dict[str, Any]) -> bool:
         return self.patch_entries({key: patch}) > 0
@@ -259,7 +323,7 @@ class IndexStore:
         """Batch metadata updates into one atomic index write."""
         with self._lock:
             self._refresh_if_external_change()
-            changed = 0
+            changed: dict[str, dict[str, Any] | None] = {}
             for key, values in patches.items():
                 entry = self._data.get(key)
                 if not isinstance(entry, dict) or not isinstance(values, dict):
@@ -271,20 +335,22 @@ class IndexStore:
                     else:
                         updated[str(field)] = deepcopy(value)
                 if updated != entry:
-                    self._data[key] = updated
-                    changed += 1
+                    changed[key] = updated
             if changed:
-                self._save()
-            return changed
+                self._commit(changed)
+            return len(changed)
 
-    def discard_entry(self, key: str) -> bool:
+    def discard_entry(self, key: str, *, expected_path: str | None = None) -> bool:
         """Remove index metadata only; never touches files."""
         with self._lock:
             self._refresh_if_external_change()
-            existed = self._data.pop(key, None) is not None
-            if existed:
-                self._save()
-            return existed
+            if self._unavailable:
+                raise OSError("索引暂不可读")
+            entry = self._data.get(key)
+            if not isinstance(entry, dict) or (expected_path is not None and entry.get("path") != expected_path):
+                return False
+            self._commit({key: None})
+            return True
 
     def restore_entry(self, key: str, entry: dict[str, Any]) -> None:
         """Restore one previously captured entry after a later commit failed."""
@@ -305,13 +371,14 @@ class IndexStore:
                 rel = str(item.get("path") or "").strip()
                 if rel:
                     self._entry_file(target, rel)
-            self._data[str(key)] = restored
-            self._save()
+            self._commit({str(key): restored})
 
     def remove_entry_and_files(self, key: str) -> bool:
         """Delete a recorded target only after strict download-root containment checks."""
         with self._lock:
             self._refresh_if_external_change()
+            if self._unavailable:
+                raise OSError("索引暂不可读")
             entry = self._data.get(key)
             if not isinstance(entry, dict):
                 return False
@@ -325,6 +392,5 @@ class IndexStore:
                     target.unlink()
                 else:
                     raise UnsafeIndexPathError(f"拒绝删除特殊文件: {target}")
-            self._data.pop(key, None)
-            self._save()
+            self._commit({key: None})
             return True

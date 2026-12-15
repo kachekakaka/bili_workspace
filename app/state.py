@@ -187,6 +187,9 @@ class AppState:
         deletion_store = DeletionStore(database)
         catalog_store = CatalogStore(database, index)
         task_store = TaskStore(database, export_index)
+        task_store.recover_exports()
+        task_store.cleanup_task_history()
+        task_store.retry_index = catalog_store.retry_sync
         library_service = LibraryService(
             database,
             catalog_store,
@@ -202,7 +205,7 @@ class AppState:
             metadata_fetcher=fetcher,
             max_history=_IN_MEMORY_TASK_HISTORY,
             initial_tasks=task_store.load_task_snapshots("library"),
-            on_state_change=lambda task_id, payload: task_store.save_task_snapshot(
+            on_state_change=lambda task_id, payload: task_store.persist_change(
                 "library", task_id, payload
             ),
             execution_semaphore=download_slots,
@@ -213,10 +216,6 @@ class AppState:
             bbdown_data_dir=runtime.bbdown_credentials_dir,
         )
 
-        def persist_device_task(task_id: str, payload: dict | None) -> None:
-            task_store.save_task_snapshot("device", task_id, payload)
-            task_store.update_export_from_task(task_id, payload)
-
         export_queue = TaskQueue(
             export_store,
             export_index,
@@ -224,7 +223,9 @@ class AppState:
             metadata_fetcher=fetcher,
             max_history=_IN_MEMORY_TASK_HISTORY,
             initial_tasks=task_store.load_task_snapshots("device"),
-            on_state_change=persist_device_task,
+            on_state_change=lambda task_id, payload: task_store.persist_change(
+                "device", task_id, payload
+            ),
             execution_semaphore=download_slots,
             min_free_bytes=runtime.min_free_bytes,
             worker_count=runtime.download_concurrency,
@@ -234,6 +235,7 @@ class AppState:
             bbdown_data_dir=runtime.bbdown_credentials_dir,
         )
 
+        task_store.on_repair = {"library": queue.notify_repaired, "device": export_queue.notify_repaired}
         checker = cookie_checker or CookieChecker(lambda: runtime.bbdown_credentials_dir)
         cover_cache = CoverCache(runtime.cache_dir / "covers")
         qr = QrLoginManager(lambda: runtime.bbdown_credentials_dir)

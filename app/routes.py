@@ -263,7 +263,6 @@ def _decorate_search_items(
     )
     tags_by_key = state.tag_store.tags_for_keys(keys) if is_admin else {}
     tombstones = state.deletion_store.for_keys(keys) if is_admin else {}
-    restored: list[str] = []
     for item in items:
         item["cover"] = _safe_cover_url(str(item.get("cover") or ""))
         key = str(item.get("bvid") or "")
@@ -282,7 +281,7 @@ def _decorate_search_items(
         elif is_admin:
             try:
                 indexed = state.index.get_valid(key)
-            except UnsafeIndexPathError:
+            except (UnsafeIndexPathError, OSError):
                 indexed = None
                 local_status = "index_error"
             if indexed is not None:
@@ -311,10 +310,10 @@ def _decorate_search_items(
 
         if is_admin:
             deleted = tombstones.get(key)
-            if local_status == "downloaded":
-                if deleted:
-                    restored.append(key)
-            elif local_status not in {"ready", "queued", "running"} and deleted:
+            if deleted and local_status not in {"ready", "queued", "running"} and (
+                local_status != "downloaded" or not isinstance(downloaded_at, (int, float))
+                or downloaded_at <= deleted["deleted_at"]
+            ):
                 local_status = "deleted"
         item.update(
             local_status=local_status,
@@ -339,8 +338,6 @@ def _decorate_search_items(
                 deleted_record=local_status == "deleted",
                 deleted_at=(tombstones.get(key) or {}).get("deleted_at"),
             )
-    if restored:
-        state.deletion_store.clear(restored)
     return data
 
 
@@ -430,6 +427,7 @@ def _decorate_group_task_counts(state: AppState, records: list[dict]) -> list[di
 
 def _decorate_task(state: AppState, task: dict, destination: str) -> dict:
     value = dict(task)
+    value.pop("_retry_index_time", None)
     value["destination"] = destination
     value["destination_label"] = "设备导出" if destination == "device" else "NAS 媒体库"
     if destination == "device":
@@ -1230,7 +1228,7 @@ def api_move_media(request: Request, media_id: str, body: MediaMoveRequest):
 @catalog_router.post("/library/{media_id}/compatible")
 def api_compatible(request: Request, media_id: str, body: CompatibleRequest):
     state = _state(request)
-    ffmpeg = find_ffmpeg(state.runtime.bbdown_dir)
+    ffmpeg = find_ffmpeg(state.config_store.get().bbdown_path())
     if not ffmpeg:
         return err("未找到 FFmpeg", 503)
     try:

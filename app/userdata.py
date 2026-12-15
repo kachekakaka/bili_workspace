@@ -99,6 +99,4 @@ class UserdataIndexStore(IndexStore):
 
             self.download_dir = resolved
             self.path = target
-            self._data = self._load()
-            self._known_stamp = self._file_stamp()
-            self._revision += 1
+            self._open_index()

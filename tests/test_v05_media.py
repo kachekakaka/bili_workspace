@@ -1,6 +1,102 @@
 from __future__ import annotations
 
+import sqlite3
+
 from tests.conftest import wait_terminal
+
+
+def test_compatible_route_uses_configured_media_tools(client, monkeypatch):
+    state = client.state_ref
+    calls = []
+
+    def start(media_id, file_id, ffmpeg):
+        calls.append((media_id, file_id, ffmpeg))
+        return {"id": "synthetic-transcode", "status": "queued"}
+
+    monkeypatch.setattr(state.catalog_store, "start_compatible", start)
+    response = client.post("/api/library/synthetic/compatible", json={"file_id": "original"})
+    assert response.status_code == 200
+    assert calls == [("synthetic", "original", state.config_store.get().bbdown_path() / "ffmpeg" / "bin" / "ffmpeg.exe")]
+
+
+def test_progress_survives_group_changes_and_later_index_sync(client):
+    _download_one(client, "BV0000000521")
+    item = client.get("/api/library").json()["data"]["items"][0]
+    progress_url = f"/api/library/{item['id']}/progress"
+    assert client.put(progress_url, json={"file_id": item["primary_file_id"], "position_sec": 42, "duration_sec": 120}).status_code == 200
+    assert client.patch(f"/api/groups/{item['group_id']}", json={"name": "保留进度"}).status_code == 200
+    _download_one(client, "BV0000000522")
+    client.state_ref.catalog_store.sync_index()
+    detail = client.get(f"/api/library/{item['id']}").json()["data"]
+    original = next(row for row in detail["files"] if row["id"] == item["primary_file_id"])
+    assert original["watch_position"] == 42
+    assert client.get("/api/library?watched=watching").json()["data"]["total"] == 1
+
+
+def test_file_set_changes_keep_other_parts_progress_persisted(client):
+    state = client.state_ref
+    task = _download_one(client, "BV0000000523")
+    item = client.get("/api/library").json()["data"]["items"][0]
+    progress_url = f"/api/library/{item['id']}/progress"
+    assert client.put(progress_url, json={"file_id": item["primary_file_id"], "position_sec": 42, "duration_sec": 120}).status_code == 200
+    original = state.runtime.media_dir / task["files"][0]["path"]
+    second = original.with_name("part-two.mp4")
+    second.write_bytes(b"synthetic second part")
+    added = {"path": second.relative_to(state.runtime.media_dir).as_posix(), "size": second.stat().st_size}
+    state.index.patch_entry(task["key"], {"files": [*task["files"], added]})
+    detail = client.get(f"/api/library/{item['id']}").json()["data"]
+    retained = next(row for row in detail["files"] if row["id"] == item["primary_file_id"])
+    assert retained["watch_position"] == 42
+    other = next(row for row in detail["files"] if row["filename"] == second.name)
+    assert client.put(progress_url, json={"file_id": other["id"], "position_sec": 17, "duration_sec": 120}).status_code == 200
+    offline = second.with_suffix(".offline")
+    second.rename(offline)
+    state.index.patch_entry(task["key"], {"title": "temporary outage"})
+    state.catalog_store.sync_index()
+    offline.rename(second)
+    state.catalog_store.retry_sync()
+    detail = client.get(f"/api/library/{item['id']}").json()["data"]
+    assert {row["id"]: row["watch_position"] for row in detail["files"]} == {
+        retained["id"]: 42, other["id"]: 17,
+    }
+    assert detail["total_size"] == original.stat().st_size + second.stat().st_size
+    state.index.patch_entry(task["key"], {"files": [added]})
+    original.unlink()
+    state.catalog_store.sync_index()
+    reader = sqlite3.connect(f"file:{state.runtime.database_path.as_posix()}?mode=ro", uri=True)
+    try:
+        assert reader.execute("SELECT file_id,position_sec FROM watch_progress").fetchall() == [(other["id"], 17)]
+    finally:
+        reader.close()
+
+
+def test_index_sync_checks_only_changed_files_and_keeps_concurrent_changes(client, monkeypatch):
+    state = client.state_ref
+    group = state.catalog_store.create_group("规模测试")
+    for n in range(30):
+        key = f"scale-{n}"
+        path = state.runtime.media_dir / key / "demo.mp4"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"synthetic")
+        state.index.put(key, title=key, path=key, files=[{"path": f"{key}/demo.mp4"}],
+                        extra={"group_id": group["id"], "group": group["display_name"]})
+    state.catalog_store.sync_index()
+    calls = []
+    original = state.index.get_valid
+
+    def checked(key):
+        calls.append(key)
+        if key == "scale-0":
+            state.index.patch_entry("scale-1", {"title": "concurrent"})
+        return original(key)
+
+    monkeypatch.setattr(state.index, "get_valid", checked)
+    state.index.patch_entry("scale-0", {"title": "changed"})
+    assert state.catalog_store.sync_index()["imported"] == 1
+    assert calls == ["scale-0"]
+    state.catalog_store.sync_index()
+    assert calls == ["scale-0", "scale-1"]
+    assert state.database.one("SELECT title FROM media WHERE source_key='scale-1'")["title"] == "concurrent"
 
 
 def _download_one(client, bvid: str = "BV0000000501") -> dict:

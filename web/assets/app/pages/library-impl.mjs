@@ -13,6 +13,14 @@ import {
 } from './shared.mjs';
 
 const UNTAGGED = '__untagged__';
+export const LIBRARY_SELECTION_LIMIT = 100;
+
+export function selectLibraryItems(selected, ids) {
+  const next = new Set([...selected, ...ids]);
+  if (next.size > LIBRARY_SELECTION_LIMIT) return false;
+  for (const id of ids) selected.add(id);
+  return true;
+}
 const SORT_ALIASES = Object.freeze({
   newest: ['newest', 'desc'],
   oldest: ['newest', 'asc'],
@@ -258,7 +266,7 @@ export async function mount(root, context) {
 
   const updateSelectionUi = () => {
     const data = libraryState.data || { items: [], page: 1, pages: 0, total: 0 };
-    summary.textContent = `共 ${data.total || 0} 个作品 · 第 ${data.page || 1} / ${data.pages || 0} 页 · 已选择 ${libraryState.selected.size}`;
+    summary.textContent = `共 ${data.total || 0} 个作品 · 第 ${data.page || 1} / ${data.pages || 0} 页 · 已选择 ${libraryState.selected.size} / ${LIBRARY_SELECTION_LIMIT}`;
     host.querySelector('#enhLibraryDownload').innerHTML = `<span aria-hidden="true">↓</span> 下载 ${libraryState.selected.size}`;
     host.querySelector('#enhLibraryDelete').innerHTML = `<span aria-hidden="true">⌫</span> 删除 ${libraryState.selected.size}`;
     for (const input of host.querySelectorAll('[data-library-select]')) {
@@ -398,6 +406,7 @@ export async function mount(root, context) {
   const selectedLibraryItems = async () => {
     const ids = [...libraryState.selected];
     if (!ids.length) return [];
+    if (ids.length > LIBRARY_SELECTION_LIMIT) throw new Error(`每次最多选择 ${LIBRARY_SELECTION_LIMIT} 个作品，请减少选择后重试`);
     const response = await context.api('/api/enhancements/library/items', {
       method: 'POST',
       body: { media_ids: ids },
@@ -471,6 +480,10 @@ export async function mount(root, context) {
   };
 
   const deleteMedia = async ids => {
+    if (ids.length > LIBRARY_SELECTION_LIMIT) {
+      context.toast.show(`每次最多选择 ${LIBRARY_SELECTION_LIMIT} 个作品，请减少选择后重试`, 'warn');
+      return false;
+    }
     const accepted = await context.confirm({
       title: ids.length > 1 ? '批量删除作品' : '删除作品',
       message: `确定删除选中的 ${ids.length} 个作品及其媒体文件吗？删除历史会被记录。`,
@@ -496,17 +509,29 @@ export async function mount(root, context) {
     let currentFile = null;
     let saveTimer = 0;
     let save = () => {};
+    const dialogController = new AbortController();
+    let pollTimer = 0;
+    let closed = false;
+    const stopPolling = () => {
+      closed = true;
+      clearTimeout(pollTimer);
+      dialogController.abort();
+    };
+    context.signal.addEventListener('abort', stopPolling, { once: true, signal: dialogController.signal });
     const modal = context.modal.open({
       title: '作品详情',
       body: '<div class="loading-card">正在载入播放器…</div>',
       onClose: () => {
         ownsModal = false;
         save();
+        stopPolling();
+        player?.pause();
       },
     });
     ownsModal = true;
     try {
-      const response = await context.api(`/api/library/${encodeURIComponent(mediaId)}`);
+      const response = await context.api(`/api/library/${encodeURIComponent(mediaId)}`, { signal: dialogController.signal });
+      if (closed || !context.isCurrent()) return;
       const media = response.data || {};
       const files = media.files || [];
       currentFile = files.find(file => file.is_primary) || files.find(file => file.kind === 'media') || files[0];
@@ -515,8 +540,70 @@ export async function mount(root, context) {
         return;
       }
       modal.root.querySelector('.modal-head h2').textContent = media.title || media.bvid || '作品详情';
-      modal.body.innerHTML = `<div class="player-shell"><video id="enhMediaPlayer" controls playsinline preload="metadata" poster="${esc(coverUrl(media.cover))}" src="/api/media/${encodeURIComponent(currentFile.id)}/stream"></video></div><div class="card flat" style="margin-top:14px;padding:0"><div class="card-head"><div><h3>${esc(media.title || media.bvid)}</h3><p>${esc(media.bvid || media.source_key)} · ${esc(media.author || '-')} · ${esc(media.duration_text || '-')} · ${esc(media.selected_quality || media.selected_resolution || '-')} · ${esc(media.selected_codec || '-')}</p></div><span class="badge brand">${esc(media.group_name || '未分组')}</span></div><div class="toolbar"><a id="enhDownloadCurrent" class="btn primary" href="/api/media/${encodeURIComponent(currentFile.id)}/download">下载当前文件</a>${media.source_url ? `<a class="btn" href="${esc(media.source_url)}" target="_blank" rel="noopener noreferrer">B站原页面</a>` : ''}<button type="button" id="enhMoveCurrentMediaGroup" class="btn">▦ 修改分组</button><button type="button" id="enhDeleteCurrentMedia" class="btn danger">删除作品</button></div></div><h3 style="margin:20px 0 10px">文件与分 P</h3><div class="file-list">${files.map(file => `<div class="file-row"><div><strong>${esc(file.filename)}</strong><div class="metric-foot">${file.kind === 'compatible' ? '兼容副本' : '原始文件'} · ${formatBytes(file.size)}${file.watch_position > 1 ? ` · 已看 ${Math.round(file.watch_position)} 秒` : ''}</div></div><button type="button" class="btn small ${file.id === currentFile.id ? 'primary' : ''}" data-enh-play-file="${esc(file.id)}">播放</button></div>`).join('')}</div>`;
+      modal.body.innerHTML = `<div class="player-shell"><video id="enhMediaPlayer" controls playsinline preload="metadata" poster="${esc(coverUrl(media.cover))}" src="/api/media/${encodeURIComponent(currentFile.id)}/stream"></video></div><div class="card flat" style="margin-top:14px;padding:0"><div class="card-head"><div><h3>${esc(media.title || media.bvid)}</h3><p>${esc(media.bvid || media.source_key)} · ${esc(media.author || '-')} · ${esc(media.duration_text || '-')} · ${esc(media.selected_quality || media.selected_resolution || '-')} · ${esc(media.selected_codec || '-')}</p></div><span class="badge brand">${esc(media.group_name || '未分组')}</span></div><div class="toolbar"><a id="enhDownloadCurrent" class="btn primary" href="/api/media/${encodeURIComponent(currentFile.id)}/download">下载当前文件</a>${media.source_url ? `<a class="btn" href="${esc(media.source_url)}" target="_blank" rel="noopener noreferrer">B站原页面</a>` : ''}<button type="button" id="enhMoveCurrentMediaGroup" class="btn">▦ 修改分组</button><button type="button" id="enhDeleteCurrentMedia" class="btn danger">删除作品</button></div></div><div class="toolbar" style="margin-top:14px"><button type="button" id="enhGenerateCompatible" class="btn">生成兼容副本</button><span id="enhCompatibleStatus" role="status" class="metric-foot"></span></div><h3 style="margin:20px 0 10px">文件与分 P</h3><div class="file-list">${files.map(file => `<div class="file-row"><div><strong>${esc(file.filename)}</strong><div class="metric-foot">${file.kind === 'compatible' ? '兼容副本' : '原始文件'} · ${formatBytes(file.size)}${file.watch_position > 1 ? ` · 已看 ${Math.round(file.watch_position)} 秒` : ''}</div></div><button type="button" class="btn small ${file.id === currentFile.id ? 'primary' : ''}" data-enh-play-file="${esc(file.id)}">播放</button></div>`).join('')}</div>`;
       player = modal.body.querySelector('#enhMediaPlayer');
+      const compatibleButton = modal.body.querySelector('#enhGenerateCompatible');
+      const compatibleStatus = modal.body.querySelector('#enhCompatibleStatus');
+      let transcodeBusy = false;
+      const updateCompatibleButton = () => {
+        compatibleButton.disabled = transcodeBusy || currentFile?.kind === 'compatible'
+          || !/\.(mp4|mkv|flv|webm|mov|ts|m4v)$/i.test(String(currentFile?.filename || ''));
+      };
+      const observeTranscode = async job => {
+        if (closed || !context.isCurrent()) return;
+        compatibleStatus.textContent = job.progress_message || (job.status === 'queued' ? '等待生成兼容副本' : '正在生成兼容副本');
+        if (job.status === 'success') {
+          const refreshed = await context.api(`/api/library/${encodeURIComponent(mediaId)}`, { signal: dialogController.signal });
+          if (closed || !context.isCurrent()) return;
+          const output = (refreshed.data?.files || []).find(file => file.id === job.output_file_id);
+          if (!output) throw new Error('兼容副本记录暂时不可用，请重新打开作品详情');
+          if (!files.some(file => file.id === output.id)) {
+            files.push(output);
+            const row = document.createElement('div');
+            row.className = 'file-row';
+            row.innerHTML = `<div><strong>${esc(output.filename)}</strong><div class="metric-foot">兼容副本 · ${formatBytes(output.size)}</div></div><button type="button" class="btn small" data-enh-play-file="${esc(output.id)}">播放</button>`;
+            modal.body.querySelector('.file-list').append(row);
+          }
+          compatibleStatus.textContent = '兼容副本已生成，请在文件列表中选择播放';
+          transcodeBusy = false;
+          updateCompatibleButton();
+        } else if (job.status === 'failed') {
+          throw new Error(job.error || job.progress_message || '兼容副本生成失败，可重试');
+        } else {
+          pollTimer = setTimeout(async () => {
+            try {
+              const result = await context.api(`/api/transcodes/${encodeURIComponent(job.id)}`, { signal: dialogController.signal });
+              await observeTranscode(result.data || {});
+            } catch (error) {
+              showTranscodeError(error);
+            }
+          }, 1500);
+        }
+      };
+      const showTranscodeError = error => {
+        if (closed || error?.name === 'AbortError') return;
+        transcodeBusy = false;
+        compatibleStatus.textContent = `${error.message || '兼容副本生成失败'}；可重试`;
+        updateCompatibleButton();
+      };
+      compatibleButton.addEventListener('click', async () => {
+        if (transcodeBusy || compatibleButton.disabled) return;
+        transcodeBusy = true;
+        updateCompatibleButton();
+        compatibleStatus.textContent = '正在提交兼容副本任务…';
+        try {
+          const result = await context.api(`/api/library/${encodeURIComponent(mediaId)}/compatible`, {
+            method: 'POST', body: { file_id: currentFile.id }, signal: dialogController.signal,
+          });
+          await observeTranscode(result.data || {});
+        } catch (error) {
+          showTranscodeError(error);
+        }
+      }, { signal: dialogController.signal });
+      player.addEventListener('error', () => {
+        if (!transcodeBusy && !compatibleStatus.textContent) compatibleStatus.textContent = '当前文件无法播放；视频编码不兼容时可生成兼容副本';
+      }, { signal: dialogController.signal });
+      updateCompatibleButton();
       const setResume = file => {
         const position = Number(file?.watch_position || 0);
         if (!player || position <= 1) return;
@@ -530,6 +617,8 @@ export async function mount(root, context) {
       };
       save = () => {
         if (!currentFile || !player || !Number.isFinite(player.duration) || player.duration <= 0) return;
+        currentFile.watch_position = player.currentTime;
+        currentFile.watch_duration = player.duration;
         context.api(`/api/library/${encodeURIComponent(mediaId)}/progress`, {
           method: 'PUT',
           body: { file_id: currentFile.id, position_sec: player.currentTime, duration_sec: player.duration },
@@ -550,12 +639,13 @@ export async function mount(root, context) {
         const file = files.find(value => String(value.id) === String(button.dataset.enhPlayFile));
         if (!file) return;
         save();
-        currentFile = file;
         player.pause();
+        currentFile = file;
         player.src = `/api/media/${encodeURIComponent(file.id)}/stream`;
         modal.body.querySelector('#enhDownloadCurrent').href = `/api/media/${encodeURIComponent(file.id)}/download`;
         for (const node of modal.body.querySelectorAll('[data-enh-play-file]')) node.classList.toggle('primary', node === button);
         setResume(file);
+        updateCompatibleButton();
         player.play().catch(() => {});
       });
       modal.body.querySelector('#enhMoveCurrentMediaGroup').addEventListener('click', () => {
@@ -567,7 +657,7 @@ export async function mount(root, context) {
         await deleteMedia([mediaId]);
       });
     } catch (error) {
-      modal.body.innerHTML = `<div class="notice bad">${esc(error.message)}</div>`;
+      if (!closed && error?.name !== 'AbortError') modal.body.innerHTML = `<div class="notice bad">${esc(error.message)}</div>`;
     }
   };
 
@@ -599,7 +689,12 @@ export async function mount(root, context) {
   host.addEventListener('change', event => {
     const input = event.target.closest('[data-library-select]');
     if (!input) return;
-    if (input.checked) libraryState.selected.add(input.dataset.librarySelect);
+    if (input.checked) {
+      if (!selectLibraryItems(libraryState.selected, [input.dataset.librarySelect])) {
+        input.checked = false;
+        context.toast.show(`每次最多选择 ${LIBRARY_SELECTION_LIMIT} 个作品`, 'warn');
+      }
+    }
     else libraryState.selected.delete(input.dataset.librarySelect);
     updateSelectionUi();
   }, { signal: context.signal });
@@ -653,7 +748,9 @@ export async function mount(root, context) {
       const value = Math.max(1, Math.min(total, Number(results.querySelector('[data-library-jump]')?.value || 1)));
       await loadLibrary(value);
     } else if (target.id === 'enhLibrarySelectVisible') {
-      for (const item of libraryState.data?.items || []) libraryState.selected.add(item.id);
+      if (!selectLibraryItems(libraryState.selected, (libraryState.data?.items || []).map(item => item.id))) {
+        context.toast.show(`本页全选会超过 ${LIBRARY_SELECTION_LIMIT} 项，当前已选 ${libraryState.selected.size} 项，还可选择 ${Math.max(0, LIBRARY_SELECTION_LIMIT - libraryState.selected.size)} 项`, 'warn');
+      }
       updateSelectionUi();
     } else if (target.id === 'enhLibraryClear') {
       libraryState.selected.clear();

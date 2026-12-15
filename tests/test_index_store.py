@@ -83,6 +83,56 @@ def test_corrupt_index_is_preserved_and_backup_used(tmp_path):
     assert list(tmp_path.glob(".bili_index.json.corrupt-*"))
 
 
+def test_temporary_read_failure_keeps_primary_and_retries_same_stamp(tmp_path, monkeypatch):
+    store = IndexStore(tmp_path)
+    store.put("A", path="items/A", files=[])
+    store.path.write_text('{"B": {"path":"items/B"}}', encoding="utf-8")
+    with monkeypatch.context() as patch:
+        def offline(_path):
+            raise PermissionError("temporarily unavailable")
+
+        patch.setattr(store, "_decode", offline)
+        assert store.get("A") and store.unavailable
+        with pytest.raises(OSError):
+            store.discard_entry("A")
+        assert store.path.exists() and not list(tmp_path.glob("*.corrupt-*"))
+    assert store.get("B") == {"path": "items/B"}
+    assert not store.unavailable
+
+
+def test_one_malformed_entry_only_recovers_that_key(tmp_path):
+    primary = tmp_path / ".bili_index.json"
+    primary.write_text('{"good":{"title":"new"},"bad":false}', encoding="utf-8")
+    store = IndexStore(tmp_path)
+    store.set_recovery(lambda _: {
+        "good": {"title": "old"}, "bad": {"title": "restored"}, "removed": {},
+    })
+    assert store.entries() == {"good": {"title": "new"}, "bad": {"title": "restored"}}
+    assert primary.is_file()
+    store.put("next", path="next", files=[])
+    assert IndexStore(tmp_path).entries() == store.entries()
+
+
+def test_failed_index_edit_is_not_saved_by_later_write(tmp_path, monkeypatch):
+    store = IndexStore(tmp_path)
+    store.put("A", title="original", path="items/A", files=[])
+    with monkeypatch.context() as patch:
+        def fail():
+            raise OSError("disk full")
+
+        patch.setattr(store, "_save", fail)
+        with pytest.raises(OSError):
+            store.patch_entry("A", {"title": "lost"})
+        with pytest.raises(OSError):
+            store.discard_entry("A")
+        with pytest.raises(OSError):
+            store.put("B", path="items/B", files=[])
+    store.put("C", path="items/C", files=[])
+    restarted = IndexStore(tmp_path)
+    assert restarted.get("A")["title"] == "original"
+    assert restarted.get("B") is None and restarted.get("C")
+
+
 def test_windows_style_paths_are_rejected_portably(tmp_path):
     store = IndexStore(tmp_path)
     for malicious in (r"C:\\victim.txt", r"C:victim.txt", r"\\server\\share\\x", r"..\\victim.txt"):

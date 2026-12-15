@@ -1,0 +1,127 @@
+{
+  "kind": "creator-profile",
+  "schema_version": 1,
+  "variants": [
+    {
+      "code": 0,
+      "data": {
+        "archive_count": 1,
+        "article_count": 1,
+        "card": {
+          "DisplayRank": "text",
+          "Official": {
+            "desc": "",
+            "role": 1,
+            "title": "",
+            "type": 1
+          },
+          "approve": false,
+          "article": 1,
+          "attention": 1,
+          "attentions": [],
+          "birthday": "",
+          "description": "",
+          "face": "https://i0.hdslb.com/bfs/archive/bili-workspace-test.jpg",
+          "face_nft": 1,
+          "face_nft_type": 1,
+          "fans": 1,
+          "friend": 1,
+          "is_senior_member": 1,
+          "level_info": {
+            "current_exp": 1,
+            "current_level": 1,
+            "current_min": 1,
+            "next_exp": 1
+          },
+          "mid": "10001",
+          "name": "text",
+          "name_render": null,
+          "nameplate": {
+            "condition": "",
+            "image": "",
+            "image_small": "",
+            "level": "",
+            "name": "",
+            "nid": 1
+          },
+          "official_verify": {
+            "desc": "",
+            "type": 1
+          },
+          "pendant": {
+            "expire": 1,
+            "image": "",
+            "image_enhance": "",
+            "image_enhance_frame": "",
+            "n_pid": 1,
+            "name": "",
+            "pid": 1
+          },
+          "place": "",
+          "rank": "text",
+          "regtime": 1,
+          "sex": "text",
+          "sign": "text",
+          "spacesta": 1,
+          "vip": {
+            "avatar_icon": {
+              "icon_resource": {}
+            },
+            "avatar_subscript": 1,
+            "avatar_subscript_url": "",
+            "due_date": 1,
+            "label": {
+              "bg_color": "",
+              "bg_style": 1,
+              "border_color": "",
+              "img_label_uri_hans": "",
+              "img_label_uri_hans_static": "text",
+              "img_label_uri_hant": "",
+              "img_label_uri_hant_static": "text",
+              "img_label_uri_i18n": "",
+              "img_label_uri_i18n_static": "",
+              "label_goto": null,
+              "label_id": 1,
+              "label_theme": "",
+              "label_type": 1,
+              "path": "",
+              "text": "",
+              "text_color": "",
+              "use_img_label": false
+            },
+            "nickname_color": "",
+            "ott_info": {
+              "overdue_time": 1700000000,
+              "pay_channel_id": "",
+              "pay_type": 1,
+              "status": 1,
+              "vip_type": 1
+            },
+            "role": 1,
+            "status": 1,
+            "super_vip": {
+              "is_super_vip": false
+            },
+            "theme_type": 1,
+            "tv_due_date": 1,
+            "tv_vip_pay_type": 1,
+            "tv_vip_status": 1,
+            "type": 1,
+            "vipStatus": 1,
+            "vipType": 1,
+            "vip_pay_type": 1
+          }
+        },
+        "follower": 1,
+        "following": false,
+        "like_num": 1,
+        "space": {
+          "l_img": "text",
+          "s_img": "text"
+        }
+      },
+      "message": "text",
+      "ttl": 1
+    }
+  ]
+}

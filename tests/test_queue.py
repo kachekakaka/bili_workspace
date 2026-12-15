@@ -9,9 +9,88 @@ from app.config import ConfigStore
 from app.index_store import IndexStore
 from app.progress import PHASE_LABELS, ProgressEvent
 from app.queue import Task, TaskQueue
+import app.queue as queue_module
 from app.task_logs import task_log_path
 from app.urls import Target
 from tests.conftest import wait_terminal
+
+
+@pytest.mark.parametrize("failure", ["cleanup", "persist", "none"])
+def test_retry_prepares_before_publication_and_preserves_terminal_on_error(tmp_env, monkeypatch, failure):
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    index = IndexStore(tmp_env.download_dir)
+    release = threading.Event()
+    started = threading.Event()
+
+    def runner(argv, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return SimpleNamespace(returncode=1, stdout="", stderr="synthetic failure")
+
+    queue = TaskQueue(store, index, runner=runner, metadata_fetcher=None,
+                      initial_tasks=[Task(id="retry-owned", key="K", url="https://example.invalid", bvid=None,
+                                          force=False, status="failed", error="original").to_dict()])
+    original = queue_module.cleanup_work_dir
+    observed = []
+
+    def cleanup(*args):
+        if threading.current_thread() is not threading.main_thread():
+            return original(*args)
+        observed.append(queue.get_task("retry-owned")["status"])
+        assert not started.is_set()
+        if failure == "cleanup":
+            raise PermissionError("synthetic busy directory")
+        return original(*args)
+
+    def persist(payload):
+        assert queue.get_task("retry-owned")["status"] == "failed"
+        assert payload["status"] == "queued"
+        if failure == "persist":
+            raise ValueError("synthetic persistence failure")
+
+    monkeypatch.setattr(queue_module, "cleanup_work_dir", cleanup)
+    try:
+        if failure != "none":
+            with pytest.raises(ValueError):
+                queue.retry("retry-owned", before_publish=persist)
+            assert queue.get_task("retry-owned")["error"] == "original"
+            assert queue.active_count() == 0
+            assert not started.is_set()
+        else:
+            queue.retry("retry-owned", before_publish=persist)
+            assert started.wait(5)
+            with pytest.raises(ValueError, match="尚未结束"):
+                queue.retry("retry-owned")
+        assert observed == ["failed"]
+    finally:
+        release.set()
+        queue.stop()
+
+
+def test_retry_drains_previous_terminal_notification_before_durable_reset(tmp_env):
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    index = IndexStore(tmp_env.download_dir)
+    release = threading.Event()
+    persisted = []
+
+    def runner(argv, **kwargs):
+        assert release.wait(5)
+        return SimpleNamespace(returncode=1, stdout="", stderr="synthetic failure")
+
+    queue = TaskQueue(store, index, runner=runner, metadata_fetcher=None,
+                      initial_tasks=[Task(id="retry-notify", key="K", url="https://example.invalid", bvid=None,
+                                          force=False, status="failed").to_dict()])
+    queue.on_state_change = lambda task_id, payload: persisted.append(payload["status"])
+    try:
+        # A finishing worker has made the terminal state visible but has not yet
+        # flushed its notification; a retry can arrive in this exact interval.
+        with queue._lock:
+            queue._notify_locked(queue._tasks["retry-notify"])
+        queue.retry("retry-notify", before_publish=lambda payload: persisted.append("durable-reset"))
+        assert persisted.index("failed") < persisted.index("durable-reset")
+    finally:
+        release.set()
+        queue.stop()
 
 
 def _target(i: int) -> Target:
@@ -449,6 +528,12 @@ def test_cancel_while_execution_slot_arrives_commits_terminal_once(tmp_env):
     entered = threading.Event()
     allow_acquire = threading.Event()
     seen = []
+    terminal_persisted = threading.Event()
+
+    def persist(_task_id, payload):
+        seen.append(payload)
+        if payload and payload["status"] == "cancelled":
+            terminal_persisted.set()
 
     class GateSemaphore:
         def acquire(self, timeout):
@@ -467,7 +552,7 @@ def test_cancel_while_execution_slot_arrives_commits_terminal_once(tmp_env):
             returncode=0, stdout="", stderr=""
         ),
         execution_semaphore=GateSemaphore(),
-        on_state_change=lambda _task_id, payload: seen.append(payload),
+        on_state_change=persist,
     )
     try:
         created = queue.enqueue([_target(206)])[0]
@@ -477,6 +562,7 @@ def test_cancel_while_execution_slot_arrives_commits_terminal_once(tmp_env):
         allow_acquire.set()
         finished = wait_terminal(queue, created["id"])
         assert finished["phase"] == "cancelled"
+        assert terminal_persisted.wait(timeout=2)
         terminal = [
             payload
             for payload in seen
@@ -517,6 +603,87 @@ def test_queued_pause_is_terminal_and_cannot_be_relabelled_as_cancel(tmp_env):
             queue.cancel_task(queued["id"])
     finally:
         release.set()
+        queue.stop()
+
+
+def test_unavailable_item_yields_to_other_work_and_recovers(tmp_env, monkeypatch):
+    from tests.conftest import artifact_runner
+
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    index = IndexStore(tmp_env.download_dir)
+    original = index.get_valid
+    target = _target(80)
+    available = threading.Event()
+    def read(key):
+        if key == target.key and not available.is_set():
+            raise OSError("offline")
+        return original(key)
+
+    monkeypatch.setattr(index, "get_valid", read)
+    queue = TaskQueue(store, index, runner=artifact_runner(), metadata_fetcher=None)
+    try:
+        with pytest.raises(queue_module.BatchConflictError) as conflict:
+            queue.enqueue([target, _target(81)], strict=True)
+        assert [item["code"] for item in conflict.value.reasons] == ["index_unavailable"]
+        assert not queue.list_tasks()
+        first, second = queue.enqueue([target, _target(81)])
+        assert wait_terminal(queue, second["id"])["status"] == "success"
+        assert queue.get_task(first["id"])["status"] == "queued"
+        available.set()
+        with queue._cv:
+            queue._deferred[first["id"]] = 0
+            queue._cv.notify_all()
+        assert wait_terminal(queue, first["id"])["status"] == "success"
+    finally:
+        queue.stop()
+
+
+def test_non_forced_download_keeps_media_that_reappears_before_publication(tmp_env, monkeypatch):
+    from tests.conftest import artifact_runner
+
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    index = IndexStore(tmp_env.download_dir)
+    promote = queue_module.promote_work_dir
+    def restore_before_commit(root, key, task_id, **kwargs):
+        directory = root / kwargs["final_rel"]
+        directory.mkdir(parents=True)
+        (directory / "old.mp4").write_bytes(b"keep")
+        index.put(key, path=kwargs["final_rel"], files=[{"path": kwargs["final_rel"] + "/old.mp4"}])
+        return promote(root, key, task_id, **kwargs)
+
+    monkeypatch.setattr(queue_module, "promote_work_dir", restore_before_commit)
+    queue = TaskQueue(store, index, runner=artifact_runner(), metadata_fetcher=None)
+    try:
+        task = queue.enqueue([_target(82)])[0]
+        assert wait_terminal(queue, task["id"])["status"] == "skipped"
+        indexed = index.get_valid(task["key"])
+        assert (tmp_env.download_dir / indexed["path"] / "old.mp4").read_bytes() == b"keep"
+    finally:
+        queue.stop()
+
+
+def test_in_place_retry_keeps_media_replaced_during_download(tmp_env, monkeypatch):
+    from tests.conftest import artifact_runner
+
+    store = ConfigStore(path=tmp_env.config_path, initial=tmp_env.initial)
+    index = IndexStore(tmp_env.download_dir)
+    queue = TaskQueue(store, index, runner=artifact_runner(), metadata_fetcher=None)
+    try:
+        task_id = queue.enqueue([_target(83)])[0]["id"]
+        completed = wait_terminal(queue, task_id)
+        assert completed["status"] == "success"
+        original = tmp_env.download_dir / completed["files"][0]["path"]
+        promote = queue_module.promote_work_dir
+
+        def change_before_commit(*args, **kwargs):
+            original.write_bytes(b"new content")
+            return promote(*args, **kwargs)
+
+        monkeypatch.setattr(queue_module, "promote_work_dir", change_before_commit)
+        queue.retry(task_id)
+        assert wait_terminal(queue, task_id)["status"] == "skipped"
+        assert original.read_bytes() == b"new content"
+    finally:
         queue.stop()
 
 

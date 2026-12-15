@@ -385,23 +385,44 @@ def assert_source_unchanged(
         raise LiveFailedError(f"{label}在真链运行期间发生变化")
 
 
-def iter_run_files(run_root: Path, workspace_root: Path) -> Iterable[Path]:
+def iter_run_files(
+    run_root: Path, workspace_root: Path, *, allow_missing: bool = False
+) -> Iterable[Path]:
     run = validate_run(run_root, workspace_root)
     pending = [run]
     while pending:
         directory = pending.pop()
-        if directory.is_symlink() or is_reparse(directory) or not directory.is_dir():
-            raise LiveInconclusiveError("真链运行目录包含不安全的目录类型")
         try:
+            metadata = directory.lstat()
+            if stat.S_ISLNK(metadata.st_mode) or (
+                getattr(metadata, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            ) or not stat.S_ISDIR(metadata.st_mode):
+                raise LiveInconclusiveError("真链运行目录包含不安全的目录类型")
             entries = list(directory.iterdir())
+        except FileNotFoundError as exc:
+            if allow_missing:
+                continue
+            raise LiveInconclusiveError("真链运行目录在枚举期间消失") from exc
         except OSError as exc:
             raise LiveInconclusiveError("无法枚举真链运行目录") from exc
         for entry in entries:
-            if entry.is_symlink() or is_reparse(entry):
+            try:
+                metadata = entry.lstat()
+            except FileNotFoundError as exc:
+                if allow_missing:
+                    continue
+                raise LiveInconclusiveError("真链运行文件在枚举期间消失") from exc
+            except OSError as exc:
+                raise LiveInconclusiveError("无法读取真链运行文件状态") from exc
+            if stat.S_ISLNK(metadata.st_mode) or (
+                getattr(metadata, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            ):
                 raise LiveInconclusiveError("真链运行目录包含重解析点")
-            if entry.is_dir():
+            if stat.S_ISDIR(metadata.st_mode):
                 pending.append(entry)
-            elif entry.is_file():
+            elif stat.S_ISREG(metadata.st_mode):
                 yield entry
             else:
                 raise LiveInconclusiveError("真链运行目录包含非常规文件")
@@ -409,11 +430,20 @@ def iter_run_files(run_root: Path, workspace_root: Path) -> Iterable[Path]:
 
 def run_size_bytes(run_root: Path, workspace_root: Path) -> int:
     total = 0
-    for path in iter_run_files(run_root, workspace_root):
+    for path in iter_run_files(run_root, workspace_root, allow_missing=True):
         try:
-            total += path.stat().st_size
+            metadata = path.lstat()
+        except FileNotFoundError:
+            # 运行中的浏览器和下载器会移除临时文件；已消失的项不占容量。
+            continue
         except OSError as exc:
             raise LiveInconclusiveError("无法统计真链运行大小") from exc
+        if not stat.S_ISREG(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        ):
+            raise LiveInconclusiveError("容量采样期间文件类型发生变化")
+        total += metadata.st_size
     return total
 
 
